@@ -68,7 +68,52 @@ test('lyrics drop preflight archives every row and retains failed sidecar writes
   await writeFile(unwritableAudio, 'audio')
   assert.deepEqual(retryLyricsRecoveryArchives(userData), { recovered: 1, failed: 0 })
   assert.equal(await readFile(join(userData, 'missing', 'bad.lrc'), 'utf8'), 'also safe in recovery')
+  assert.equal(existsSync(`${result.recoveryPath}.recovered`), true)
+
+  // Subsequent startup calls skip already-recovered archives without re-reading
+  // or re-hashing them (even if the archive contents were altered afterwards).
+  await writeFile(result.recoveryPath, '{not-valid-json')
+  assert.deepEqual(retryLyricsRecoveryArchives(userData), { recovered: 0, failed: 0 })
 
   recovery.entries[1].plain = 'tampered'
   assert.throws(() => verifyLyricsRecoveryPayload(recovery), /checksum mismatch/)
+})
+
+test('initial materialization marks fully recovered archives so later startups skip them', async () => {
+  const userData = await mkdtemp(join(tmpdir(), 'crate-lyrics-clean-'))
+  const audio = join(userData, 'clean.flac')
+  await writeFile(audio, 'audio')
+
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE tracks (id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+    CREATE TABLE track_lyrics (
+      track_id INTEGER PRIMARY KEY,
+      synced_lyrics_lrc TEXT,
+      plain_lyrics TEXT,
+      source TEXT NOT NULL,
+      source_id TEXT,
+      source_url TEXT,
+      confidence REAL NOT NULL,
+      instrumental INTEGER NOT NULL,
+      is_user_edited INTEGER NOT NULL,
+      fetched_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `)
+  db.prepare('INSERT INTO tracks VALUES (?, ?)').run(1, audio)
+  db.prepare(`
+    INSERT INTO track_lyrics VALUES (1, '[00:00.50]hello', NULL, 'user', NULL, NULL, 1, 0, 1, NULL, 1, 2)
+  `).run()
+
+  const result = materializeLyricsSidecars(db, userData)
+  assert.equal(result.archived, 1)
+  assert.equal(result.written, 1)
+  assert.equal(result.failed, 0)
+  assert.ok(result.recoveryPath && existsSync(result.recoveryPath))
+  assert.equal(existsSync(`${result.recoveryPath}.recovered`), true)
+
+  await writeFile(result.recoveryPath, '{not-valid-json')
+  assert.deepEqual(retryLyricsRecoveryArchives(userData), { recovered: 0, failed: 0 })
 })

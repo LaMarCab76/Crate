@@ -37,6 +37,8 @@ struct ca_decoder {
   SwrContext *swr;
   int swr_in_rate;
   int swr_in_format;
+  int swr_out_rate;
+  int swr_out_channels;
   AVChannelLayout swr_in_layout;
 
   int out_rate;
@@ -123,10 +125,12 @@ static void decoder_free(ca_decoder *d) {
 
 static int fifo_reserve(ca_decoder *d, int64_t extra_frames) {
   int ch = d->out_channels;
-  if (d->fifo_offset > 0) {
-    if (d->fifo_count > 0) {
-      memmove(d->fifo, d->fifo + d->fifo_offset * ch, (size_t)(d->fifo_count * ch) * sizeof(float));
-    }
+  if (d->fifo_count == 0) {
+    d->fifo_offset = 0;
+  } else if (d->fifo_capacity - d->fifo_offset - d->fifo_count >= extra_frames) {
+    return CA_OK;
+  } else if (d->fifo_offset > 0) {
+    memmove(d->fifo, d->fifo + d->fifo_offset * ch, (size_t)(d->fifo_count * ch) * sizeof(float));
     d->fifo_offset = 0;
   }
   int64_t needed = d->fifo_count + extra_frames;
@@ -158,6 +162,7 @@ static int ensure_swr(ca_decoder *d, const AVFrame *frame) {
     return ca__fail(CA_ERR_DECODE, "decoder: unsupported channel count %d", channels);
   }
   if (d->swr && d->swr_in_rate == frame->sample_rate && d->swr_in_format == frame->format &&
+      d->swr_out_rate == d->out_rate && d->swr_out_channels == d->out_channels &&
       av_channel_layout_compare(&d->swr_in_layout, &frame->ch_layout) == 0) {
     return CA_OK;
   }
@@ -201,6 +206,8 @@ static int ensure_swr(ca_decoder *d, const AVFrame *frame) {
 
   d->swr_in_rate = frame->sample_rate;
   d->swr_in_format = frame->format;
+  d->swr_out_rate = d->out_rate;
+  d->swr_out_channels = d->out_channels;
   av_channel_layout_copy(&d->swr_in_layout, &frame->ch_layout);
   return CA_OK;
 }
@@ -626,6 +633,7 @@ CA_API int64_t ca_decoder_read(ca_decoder *d, void *out, int64_t max_frames) {
       }
       d->fifo_offset += n;
       d->fifo_count -= n;
+      if (d->fifo_count == 0) d->fifo_offset = 0;
       d->position += n;
       done += n;
       continue;
@@ -663,8 +671,14 @@ CA_API int ca_decoder_seek(ca_decoder *d, double seconds) {
   }
 
   avcodec_flush_buffers(d->codec);
-  swr_free(&d->swr);
-  av_channel_layout_uninit(&d->swr_in_layout);
+  if (d->swr) {
+    /* Re-init flushes buffered delay/phase state without recomputing the
+     * 64-tap x 4096-phase polyphase table when formats are unchanged. */
+    if (d->swr_out_rate != d->out_rate || d->swr_out_channels != d->out_channels || swr_init(d->swr) < 0) {
+      swr_free(&d->swr);
+      av_channel_layout_uninit(&d->swr_in_layout);
+    }
+  }
   d->fifo_offset = 0;
   d->fifo_count = 0;
   d->demux_eof = 0;
@@ -695,6 +709,8 @@ int ca__decoder_set_output(ca_decoder *d, int sample_rate, int channels) {
   }
   if (d->out_rate == sample_rate && d->out_channels == channels) return CA_OK;
   double position = ca_decoder_get_position(d);
+  swr_free(&d->swr);
+  av_channel_layout_uninit(&d->swr_in_layout);
   free(d->fifo);
   d->fifo = NULL;
   d->fifo_capacity = 0;

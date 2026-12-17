@@ -20,7 +20,6 @@ import {
 } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { hostname, platform, tmpdir, userInfo } from 'node:os'
-import extractZip from 'extract-zip'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { getDatabase } from '../db/database'
 import { getRepos } from '../db/repositories'
@@ -71,6 +70,12 @@ import {
 } from '../duplicates/native'
 import { sidecarPathFor } from '../lyrics/providers/SidecarLrcProvider'
 import { sanitizeLegacyDeviceSyncJournal } from './deviceSyncJournalSanitizer'
+import {
+  appendSyncJournalEvents,
+  removeSyncJournalEvents,
+  replaySyncJournalEventsFile,
+  type SyncJournalEvent,
+} from './deviceSyncJournalLog'
 import {
   canJoinActiveDeviceScan,
   collectDeviceAudioFiles,
@@ -164,6 +169,12 @@ const VOLUME_MONITOR_INTERVAL_MS = 5000
 const TEXT_PROBE_LIMIT = 16 * 1024
 const MAX_YAML_BYTES = 8 * 1024 * 1024
 const MAX_JOURNAL_STEPS = 100_000
+const EMPTY_DEVICE_VERSIONS: DeviceVersionInfo = {
+  crateStateVersion: null,
+  machineStateVersion: null,
+  rockboxVersion: null,
+  firmwareVersion: null,
+}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve))
@@ -333,6 +344,7 @@ interface SyncJournalYaml {
   startedAt: string
   updatedAt: string
   completedAt?: string
+  eventsEpoch?: string
   actions: SyncJournalStep[]
   artwork: SyncJournalStep[]
   pcTargetImported?: boolean
@@ -730,6 +742,14 @@ export class DeviceSyncService {
   private ignoredUnknownRoots = new Set<string>()
   private ignoredUnknownRootsLoaded = false
   private portableStateCache = new Map<string, DevicePortableState>()
+  private deviceVersionsCache = new Map<string, {
+    rootPath: string
+    hasRockbox: number
+    versions: DeviceVersionInfo
+  }>()
+  private deviceVersionsEpoch = new Map<string, number>()
+  private deviceVersionsGlobalEpoch = 0
+  private lastMountedRootsKey: string | null = null
   private volumeMonitorTimer: ReturnType<typeof setInterval> | null = null
   private lastVolumeSignature = ''
   private readonly duplicateDeviceFingerprintProvider: FingerprintProvider =
@@ -754,8 +774,10 @@ export class DeviceSyncService {
     const roots = await this.candidateRoots()
     const out: DeviceCandidate[] = []
     for (const rootPath of roots) {
-      const hasRockbox = existsSync(join(rootPath, '.rockbox'))
-      const hasCrateState = existsSync(join(rootPath, APP_STATE_DIR, 'device.yaml'))
+      const [hasRockbox, hasCrateState] = await Promise.all([
+        pathExists(join(rootPath, '.rockbox')),
+        pathExists(join(rootPath, APP_STATE_DIR, 'device.yaml')),
+      ])
       if (!hasRockbox && !hasCrateState) continue
       out.push({
         token: getPathAuthorizationService().issue(rootPath, [
@@ -774,6 +796,11 @@ export class DeviceSyncService {
   async volumeSnapshot(): Promise<DeviceVolumeSnapshot> {
     await this.loadIgnoredUnknownRoots()
     const roots = await this.candidateRoots()
+    const mountedRootsKey = [...roots].sort().join('\0')
+    if (this.lastMountedRootsKey !== null && this.lastMountedRootsKey !== mountedRootsKey) {
+      this.invalidateDeviceVersionsCache()
+    }
+    this.lastMountedRootsKey = mountedRootsKey
     const libraryRoots = getRepos()
       .folders
       .list()
@@ -1046,6 +1073,7 @@ export class DeviceSyncService {
 
     await writeYamlFile(join(stateDir, 'device.yaml'), deviceYaml)
     await writeYamlFile(machinePath, machineYaml)
+    this.invalidateDeviceVersionsCache(deviceId)
     this.upsertDevice({
       id: deviceId,
       name,
@@ -1136,6 +1164,7 @@ export class DeviceSyncService {
     try {
       await writeYamlFile(devicePath, deviceYaml)
       await writeYamlFile(machinePath, machineYaml)
+      this.invalidateDeviceVersionsCache(row.id)
       this.setPortableState(row.id, true, null)
     } catch (err) {
       if (!isPortableWriteError(err)) throw err
@@ -1164,6 +1193,7 @@ export class DeviceSyncService {
     getDatabase()
       .prepare(`UPDATE devices SET track_count = ?, last_scan_at = ?, last_seen_at = ? WHERE id = ?`)
       .run(nextTrackCount, scannedAt, scannedAt, row.id)
+    this.invalidateDeviceVersionsCache(row.id)
     const device = await this.rowToRecordAsync(this.getDeviceRow(row.id)!)
     await this.publishVolumeSnapshot(true)
     return {
@@ -1321,7 +1351,7 @@ export class DeviceSyncService {
         false,
       )
       const journalPath = this.journalPath(row.id, journal.id)
-      await writeYamlFile(journalPath, journal)
+      await this.writeCompactedJournal(journalPath, journal)
 
       try {
         await this.optimizeArtworkForJournal(
@@ -1338,8 +1368,9 @@ export class DeviceSyncService {
         journal.phase = 'complete'
         journal.completedAt = completedAt
         journal.updatedAt = completedAt
-        await writeYamlFile(journalPath, journal).catch(() => undefined)
+        await this.writeCompactedJournal(journalPath, journal).catch(() => undefined)
         await unlink(journalPath).catch(() => undefined)
+        await removeSyncJournalEvents(journalPath)
         getDatabase()
           .prepare(`UPDATE devices SET last_seen_at = ? WHERE id = ?`)
           .run(completedAt, row.id)
@@ -1352,7 +1383,7 @@ export class DeviceSyncService {
         journal.phase = 'complete'
         journal.completedAt = completedAt
         journal.updatedAt = completedAt
-        await writeYamlFile(journalPath, journal).catch(() => undefined)
+        await this.writeCompactedJournal(journalPath, journal).catch(() => undefined)
         throw err
       }
     })
@@ -1518,6 +1549,7 @@ export class DeviceSyncService {
     for (const relativePath of [...candidatePaths]) {
       files.push(await this.deleteRockboxThemePath(rockboxRoot, relativePath))
     }
+    this.invalidateDeviceVersionsCache(row.id)
 
     const after = await scanRockboxThemes(row.root_path)
     return {
@@ -1542,6 +1574,7 @@ export class DeviceSyncService {
     for (const rawPath of [...new Set(sourcePaths.map(path => resolve(path)))]) {
       sources.push(await this.installRockboxThemeSource(rockboxRoot, rawPath))
     }
+    this.invalidateDeviceVersionsCache(row.id)
 
     return {
       installed: sources.filter(source => source.status === 'installed').length,
@@ -1806,7 +1839,7 @@ export class DeviceSyncService {
         writeCompleteState,
       )
       const journalPath = this.journalPath(plan.deviceId, journal.id)
-      await writeYamlFile(journalPath, journal)
+      await this.writeCompactedJournal(journalPath, journal)
       this.upsertSyncRun(runId, executablePlan, startedAt)
 
       const result = await this.executeJournal(
@@ -1850,7 +1883,7 @@ export class DeviceSyncService {
       journal.deviceRoot = row.root_path
       journal.deviceMusicRoot = deviceMusicRoot
       journal.updatedAt = nowIso()
-      await writeYamlFile(found.path, journal)
+      await this.writeCompactedJournal(found.path, journal)
       this.upsertSyncRun(journal.runId, journal.plan, journal.startedAt)
 
       return this.executeJournal(
@@ -1872,13 +1905,12 @@ export class DeviceSyncService {
     found.journal.phase = null
     found.journal.updatedAt = nowIso()
     found.journal.completedAt = found.journal.updatedAt
-    await writeYamlFile(found.path, found.journal)
+    await this.writeCompactedJournal(found.path, found.journal)
   }
 
   private async candidateRoots(): Promise<string[]> {
     const roots: string[] = []
     const pushChildren = async (root: string) => {
-      if (!existsSync(root)) return
       try {
         const entries = await readdir(root, { withFileTypes: true })
         for (const entry of entries) {
@@ -1886,16 +1918,22 @@ export class DeviceSyncService {
           roots.push(join(root, entry.name))
         }
       } catch {
-        /* ignore unreadable mount root */
+        /* ignore missing or unreadable mount root */
       }
     }
 
     if (process.platform === 'darwin') {
       await pushChildren('/Volumes')
     } else if (process.platform === 'win32') {
-      for (let code = 68; code <= 90; code++) {
-        const drive = `${String.fromCharCode(code)}:\\`
-        if (existsSync(drive)) roots.push(drive)
+      const drives = Array.from(
+        { length: 90 - 68 + 1 },
+        (_, index) => `${String.fromCharCode(68 + index)}:\\`,
+      )
+      const accessible = await Promise.all(
+        drives.map(async drive => ((await pathExists(drive)) ? drive : null)),
+      )
+      for (const drive of accessible) {
+        if (drive) roots.push(drive)
       }
     } else {
       const user = userInfo().username
@@ -1912,6 +1950,12 @@ export class DeviceSyncService {
 
   private journalPath(deviceId: string, journalId: string): string {
     return join(this.hostJournalDir(deviceId), `sync-${journalId}.yaml`)
+  }
+
+  private async writeCompactedJournal(journalPath: string, journal: SyncJournalYaml): Promise<void> {
+    journal.eventsEpoch = randomUUID().slice(0, 12)
+    await writeYamlFile(journalPath, journal)
+    await removeSyncJournalEvents(journalPath)
   }
 
   private createSyncJournal(
@@ -1981,9 +2025,22 @@ export class DeviceSyncService {
       const journal = await readYamlFile<SyncJournalYaml>(path)
       if (!this.isPendingJournal(journal)) continue
       journal.artwork ??= []
-      if (trusted && sanitizeLegacyDeviceSyncJournal(journal)) {
-        await writeYamlFile(path, journal).catch(() => undefined)
+      if (trusted) {
+        try {
+          await replaySyncJournalEventsFile(path, journal, {
+            maxSteps: MAX_JOURNAL_STEPS,
+            onMalformedLine: (lineNumber, err) => {
+              console.warn(`[devices] skipping malformed journal event line ${lineNumber} in ${path}:`, errorMessage(err))
+            },
+          })
+        } catch (err) {
+          console.warn(`[devices] failed to replay journal events for ${path}:`, errorMessage(err))
+        }
       }
+      if (trusted && sanitizeLegacyDeviceSyncJournal(journal)) {
+        await this.writeCompactedJournal(path, journal).catch(() => undefined)
+      }
+      if (!this.isPendingJournal(journal)) continue
       out.push({ path, journal, trusted })
     }
     return out
@@ -2082,9 +2139,12 @@ export class DeviceSyncService {
     relativePath: string,
     filePath: string,
     outcome: DeviceCopyArtworkOutcome,
-  ): void {
+    artworkById?: Map<string, SyncJournalStep>,
+  ): SyncJournalStep {
     const stepId = `artwork:${keyForRelativePath(relativePath)}`
-    let step = journal.artwork.find(item => item.id === stepId)
+    let step = artworkById
+      ? artworkById.get(stepId)
+      : journal.artwork.find(item => item.id === stepId)
     if (!step) {
       step = {
         id: stepId,
@@ -2095,11 +2155,13 @@ export class DeviceSyncService {
         status: 'pending',
       }
       journal.artwork.push(step)
+      artworkById?.set(stepId, step)
     } else {
       step.sourcePath = filePath
       step.destinationPath = filePath
     }
     this.setJournalStepCompleted(journal, step, outcome.optimized ? 'optimized' : 'skipped', outcome.bytesSaved)
+    return step
   }
 
   private toPendingJournal(journal: SyncJournalYaml, trusted: boolean): DevicePendingJournal {
@@ -2126,7 +2188,7 @@ export class DeviceSyncService {
     }
   }
 
-  private setJournalStepRunning(journal: SyncJournalYaml, step: SyncJournalStep, phase: DeviceSyncPhase): void {
+  private setJournalStepRunning(journal: SyncJournalYaml, step: SyncJournalStep, phase: DeviceSyncPhase): string {
     const updatedAt = nowIso()
     step.status = 'running'
     step.startedAt = updatedAt
@@ -2137,6 +2199,7 @@ export class DeviceSyncService {
     journal.status = 'running'
     journal.phase = phase
     journal.updatedAt = updatedAt
+    return updatedAt
   }
 
   private setJournalStepCompleted(
@@ -2144,23 +2207,26 @@ export class DeviceSyncService {
     step: SyncJournalStep,
     outcome: JournalStepOutcome,
     bytesSaved?: number,
-  ): void {
+  ): string {
     const updatedAt = nowIso()
     step.status = 'completed'
     step.outcome = outcome
     step.completedAt = updatedAt
     if (bytesSaved && bytesSaved > 0) step.bytesSaved = bytesSaved
+    else delete step.bytesSaved
     delete step.error
     journal.updatedAt = updatedAt
+    return updatedAt
   }
 
-  private setJournalStepFailed(journal: SyncJournalYaml, step: SyncJournalStep, err: unknown): void {
+  private setJournalStepFailed(journal: SyncJournalYaml, step: SyncJournalStep, err: unknown): string {
     const updatedAt = nowIso()
     step.status = 'failed'
     step.error = err instanceof Error ? err.message : String(err)
     step.completedAt = updatedAt
     journal.status = 'failed'
     journal.updatedAt = updatedAt
+    return updatedAt
   }
 
   private failedSteps(journal: SyncJournalYaml): DeviceSyncFailure[] {
@@ -2210,8 +2276,14 @@ export class DeviceSyncService {
         this.broadcastSyncProgress(plan, 'refreshing', journal.actions.length, journal.actions.length)
         if (copiedIntoPcTarget && plan.pcTargetPath && !journal.pcTargetImported) {
           await this.importPcTarget(plan.pcTargetPath)
+          const updatedAt = nowIso()
           journal.pcTargetImported = true
-          await writeYamlFile(journalPath, journal)
+          journal.updatedAt = updatedAt
+          await appendSyncJournalEvents(journalPath, [{
+            type: 'pc_target_imported',
+            epoch: journal.eventsEpoch,
+            updatedAt,
+          }])
         }
         for (const folderId of affectedPcFolderIds) {
           const folder = getRepos().folders.getById(folderId)
@@ -2244,7 +2316,7 @@ export class DeviceSyncService {
         journal.completedAt = completedAt
         journal.updatedAt = completedAt
         journal.result = result
-        await writeYamlFile(journalPath, journal)
+        await this.writeCompactedJournal(journalPath, journal)
         await unlink(journalPath).catch(() => undefined)
       } else {
         this.finishSyncRun(journal.runId, 'failed', completedAt, result)
@@ -2252,7 +2324,7 @@ export class DeviceSyncService {
         journal.completedAt = completedAt
         journal.updatedAt = completedAt
         journal.result = result
-        await writeYamlFile(journalPath, journal)
+        await this.writeCompactedJournal(journalPath, journal)
       }
 
       broadcast('library:changed', { reason: 'device-sync' })
@@ -2281,7 +2353,7 @@ export class DeviceSyncService {
       journal.completedAt = completedAt
       journal.updatedAt = completedAt
       journal.result = result
-      await writeYamlFile(journalPath, journal).catch(() => undefined)
+      await this.writeCompactedJournal(journalPath, journal).catch(() => undefined)
       await trash.flush().catch(() => undefined)
       return result
     }
@@ -2302,6 +2374,7 @@ export class DeviceSyncService {
     },
   ): Promise<boolean> {
     const actionById = new Map(plan.actions.map(action => [action.id, action]))
+    const artworkById = new Map(journal.artwork.map(step => [step.id, step]))
     let copiedIntoPcTarget = journal.actions.some(step =>
       step.status === 'completed' && (step.kind === 'copy_device_to_pc' || step.kind === 'replace_pc')
     )
@@ -2315,9 +2388,16 @@ export class DeviceSyncService {
       if (step.status === 'completed') continue
       const action = actionById.get(step.id)
       if (!action || action.kind === 'skip_conflict') {
-        this.setJournalStepCompleted(journal, step, 'skipped')
+        const completedAt = this.setJournalStepCompleted(journal, step, 'skipped')
         completed += 1
-        await writeYamlFile(journalPath, journal)
+        await appendSyncJournalEvents(journalPath, [{
+          type: 'step_completed',
+          epoch: journal.eventsEpoch,
+          list: 'actions',
+          stepId: step.id,
+          outcome: 'skipped',
+          completedAt,
+        }])
         continue
       }
 
@@ -2326,23 +2406,64 @@ export class DeviceSyncService {
         title: action.title,
         kind: action.kind,
       })
-      this.setJournalStepRunning(journal, step, phase)
-      await writeYamlFile(journalPath, journal)
+      const startedAt = this.setJournalStepRunning(journal, step, phase)
+      await appendSyncJournalEvents(journalPath, [{
+        type: 'step_running',
+        epoch: journal.eventsEpoch,
+        list: 'actions',
+        stepId: step.id,
+        phase,
+        updatedAt: startedAt,
+      }])
 
+      const postEvents: SyncJournalEvent[] = []
       try {
         const result = await this.applyAction(action, ctx)
         if (result.deviceArtwork && action.destinationPath) {
-          this.recordInlineArtworkOptimization(journal, action.relativePath, action.destinationPath, result.deviceArtwork)
+          const artworkStep = this.recordInlineArtworkOptimization(
+            journal,
+            action.relativePath,
+            action.destinationPath,
+            result.deviceArtwork,
+            artworkById,
+          )
+          postEvents.push({
+            type: 'artwork_upsert_completed',
+            epoch: journal.eventsEpoch,
+            stepId: artworkStep.id,
+            relativePath: artworkStep.relativePath,
+            sourcePath: artworkStep.sourcePath ?? action.destinationPath,
+            destinationPath: artworkStep.destinationPath ?? action.destinationPath,
+            outcome: artworkStep.outcome === 'optimized' ? 'optimized' : 'skipped',
+            completedAt: artworkStep.completedAt ?? journal.updatedAt,
+            ...(artworkStep.bytesSaved && artworkStep.bytesSaved > 0 ? { bytesSaved: artworkStep.bytesSaved } : {}),
+          })
         }
         if (action.kind === 'copy_device_to_pc' || action.kind === 'replace_pc') {
           copiedIntoPcTarget = true
         }
-        this.setJournalStepCompleted(journal, step, 'applied')
+        const completedAt = this.setJournalStepCompleted(journal, step, 'applied')
         completed += 1
+        postEvents.push({
+          type: 'step_completed',
+          epoch: journal.eventsEpoch,
+          list: 'actions',
+          stepId: step.id,
+          outcome: 'applied',
+          completedAt,
+        })
       } catch (err) {
-        this.setJournalStepFailed(journal, step, err)
+        const completedAt = this.setJournalStepFailed(journal, step, err)
+        postEvents.push({
+          type: 'step_failed',
+          epoch: journal.eventsEpoch,
+          list: 'actions',
+          stepId: step.id,
+          error: step.error ?? errorMessage(err),
+          completedAt,
+        })
       }
-      await writeYamlFile(journalPath, journal)
+      await appendSyncJournalEvents(journalPath, postEvents)
     }
 
     return copiedIntoPcTarget
@@ -2365,10 +2486,11 @@ export class DeviceSyncService {
     let prepared = 0
     for (const file of files) {
       const relativePath = toPosixRelative(deviceMusicRoot, file)
-      activeRelativePaths.add(keyForRelativePath(relativePath))
-      if (!artworkByPath.has(keyForRelativePath(relativePath))) {
+      const relKey = keyForRelativePath(relativePath)
+      activeRelativePaths.add(relKey)
+      if (!artworkByPath.has(relKey)) {
         const step: SyncJournalStep = {
-          id: `artwork:${keyForRelativePath(relativePath)}`,
+          id: `artwork:${relKey}`,
           kind: 'optimize_artwork',
           relativePath,
           sourcePath: file,
@@ -2376,7 +2498,7 @@ export class DeviceSyncService {
           status: 'pending',
         }
         journal.artwork.push(step)
-        artworkByPath.set(keyForRelativePath(relativePath), step)
+        artworkByPath.set(relKey, step)
       }
       prepared += 1
       if (shouldYieldArtworkAnalysis(prepared, files.length)) {
@@ -2391,14 +2513,33 @@ export class DeviceSyncService {
       }
     }
 
-    await writeYamlFile(journalPath, journal)
+    await this.writeCompactedJournal(journalPath, journal)
 
     const total = journal.artwork.length
+    const isProcessedStatus = (status: JournalStepStatus): boolean =>
+      status === 'completed' || status === 'failed'
+    let processedCount = countProcessedArtworkSteps(journal.artwork)
 
     let processed = 0
-    let pendingJournalFlush = false
+    const pendingEvents: SyncJournalEvent[] = []
+    const flushPendingEvents = async (): Promise<void> => {
+      if (pendingEvents.length === 0) return
+      const batch = pendingEvents.splice(0, pendingEvents.length)
+      await appendSyncJournalEvents(journalPath, batch)
+    }
+
     for (const step of journal.artwork) {
       if (step.status === 'completed') continue
+
+      const transition = <T>(fn: () => T): T => {
+        const wasProcessed = isProcessedStatus(step.status)
+        const value = fn()
+        const isNowProcessed = isProcessedStatus(step.status)
+        if (wasProcessed !== isNowProcessed) {
+          processedCount += isNowProcessed ? 1 : -1
+        }
+        return value
+      }
 
       const filePath = fromPosix(deviceMusicRoot, step.relativePath)
       try {
@@ -2407,56 +2548,80 @@ export class DeviceSyncService {
           // Read-only probe: the file is gone or its artwork is already within the
           // limit. Mark it skipped without copying the whole audio file to a temp,
           // which is what made the on-sync pass far slower than the direct optimize.
-          this.setJournalStepCompleted(journal, step, 'skipped')
-          pendingJournalFlush = true
+          const completedAt = transition(() => this.setJournalStepCompleted(journal, step, 'skipped'))
+          pendingEvents.push({
+            type: 'step_completed',
+            epoch: journal.eventsEpoch,
+            list: 'artwork',
+            stepId: step.id,
+            outcome: 'skipped',
+            completedAt,
+          })
         } else {
-          this.setJournalStepRunning(journal, step, 'optimizing_artwork')
-          await writeYamlFile(journalPath, journal)
+          const startedAt = transition(() => this.setJournalStepRunning(journal, step, 'optimizing_artwork'))
+          pendingEvents.push({
+            type: 'step_running',
+            epoch: journal.eventsEpoch,
+            list: 'artwork',
+            stepId: step.id,
+            phase: 'optimizing_artwork',
+            updatedAt: startedAt,
+          })
+          await flushPendingEvents()
           this.broadcastSyncProgress(
             plan,
             'optimizing_artwork',
-            countProcessedArtworkSteps(journal.artwork),
+            processedCount,
             total,
             step.relativePath,
           )
           const outcome = await this.optimizeArtworkAtomically(filePath, artworkMaxEdge)
-          this.setJournalStepCompleted(
+          const completedAt = transition(() => this.setJournalStepCompleted(
             journal,
             step,
             outcome.optimized ? 'optimized' : 'skipped',
             outcome.bytesSaved,
-          )
-          await writeYamlFile(journalPath, journal)
-          pendingJournalFlush = false
+          ))
+          await appendSyncJournalEvents(journalPath, [{
+            type: 'step_completed',
+            epoch: journal.eventsEpoch,
+            list: 'artwork',
+            stepId: step.id,
+            outcome: outcome.optimized ? 'optimized' : 'skipped',
+            completedAt,
+            ...(outcome.bytesSaved > 0 ? { bytesSaved: outcome.bytesSaved } : {}),
+          }])
         }
       } catch (err) {
-        this.setJournalStepFailed(journal, step, err)
-        pendingJournalFlush = true
+        const completedAt = transition(() => this.setJournalStepFailed(journal, step, err))
+        pendingEvents.push({
+          type: 'step_failed',
+          epoch: journal.eventsEpoch,
+          list: 'artwork',
+          stepId: step.id,
+          error: step.error ?? errorMessage(err),
+          completedAt,
+        })
       }
 
       processed += 1
       this.broadcastSyncProgress(
         plan,
         'optimizing_artwork',
-        countProcessedArtworkSteps(journal.artwork),
+        processedCount,
         total,
         step.relativePath,
       )
       if (shouldYieldArtworkAnalysis(processed, total)) {
-        if (pendingJournalFlush) {
-          await writeYamlFile(journalPath, journal)
-          pendingJournalFlush = false
-        }
+        await flushPendingEvents()
         await yieldToEventLoop()
       }
     }
-    if (pendingJournalFlush) {
-      await writeYamlFile(journalPath, journal)
-    }
+    await flushPendingEvents()
     this.broadcastSyncProgress(
       plan,
       'optimizing_artwork',
-      countProcessedArtworkSteps(journal.artwork),
+      processedCount,
       total,
       undefined,
       undefined,
@@ -2747,6 +2912,8 @@ export class DeviceSyncService {
           throw new Error('Only folders and .zip files can be installed as Rockbox themes')
         }
         tempDir = await mkdtemp(join(tmpdir(), 'crate-rockbox-theme-'))
+        const extractZipModule = await import('extract-zip')
+        const extractZip = (extractZipModule.default ?? extractZipModule) as typeof import('extract-zip')
         await extractZip(source, { dir: tempDir })
         installRoot = tempDir
       } else if (!sourceStat.isDirectory()) {
@@ -2939,7 +3106,23 @@ export class DeviceSyncService {
     return normalized.join('/')
   }
 
+  private invalidateDeviceVersionsCache(deviceId?: string): void {
+    if (deviceId === undefined) {
+      this.deviceVersionsCache.clear()
+      this.deviceVersionsGlobalEpoch += 1
+      return
+    }
+    this.deviceVersionsCache.delete(deviceId)
+    this.deviceVersionsEpoch.set(deviceId, (this.deviceVersionsEpoch.get(deviceId) ?? 0) + 1)
+  }
+
   private async deviceVersionsAsync(row: DeviceRow): Promise<DeviceVersionInfo> {
+    const cached = this.deviceVersionsCache.get(row.id)
+    if (cached && cached.rootPath === row.root_path && cached.hasRockbox === row.has_rockbox) {
+      return { ...cached.versions }
+    }
+    const globalEpoch = this.deviceVersionsGlobalEpoch
+    const deviceEpoch = this.deviceVersionsEpoch.get(row.id) ?? 0
     const stateDir = join(row.root_path, APP_STATE_DIR)
     const [deviceYaml, machineStateVersion, rockboxVersion, firmwareVersion] = await Promise.all([
       readYamlFile<DeviceYaml>(join(stateDir, 'device.yaml')),
@@ -2947,12 +3130,23 @@ export class DeviceSyncService {
       this.detectRockboxVersion(row.root_path),
       this.detectFirmwareVersion(row.root_path),
     ])
-    return {
+    const versions: DeviceVersionInfo = {
       crateStateVersion: typeof deviceYaml?.version === 'number' ? deviceYaml.version : null,
       machineStateVersion,
       rockboxVersion,
       firmwareVersion,
     }
+    if (
+      this.deviceVersionsGlobalEpoch === globalEpoch &&
+      (this.deviceVersionsEpoch.get(row.id) ?? 0) === deviceEpoch
+    ) {
+      this.deviceVersionsCache.set(row.id, {
+        rootPath: row.root_path,
+        hasRockbox: row.has_rockbox,
+        versions,
+      })
+    }
+    return { ...versions }
   }
 
   private async detectMachineStateVersion(stateDir: string): Promise<number | null> {
@@ -3080,11 +3274,13 @@ export class DeviceSyncService {
   }
 
   private async rowToRecordAsync(row: DeviceRow): Promise<DeviceRecord> {
-    const [isAvailable, versions] = await Promise.all([
-      pathExists(row.root_path),
-      this.deviceVersionsAsync(row),
-    ])
-    return this.rowToRecord(row, isAvailable, versions)
+    const isAvailable = await pathExists(row.root_path)
+    if (!isAvailable) {
+      this.invalidateDeviceVersionsCache(row.id)
+      return this.rowToRecord(row, false, { ...EMPTY_DEVICE_VERSIONS })
+    }
+    const versions = await this.deviceVersionsAsync(row)
+    return this.rowToRecord(row, true, versions)
   }
 
   // Folders (libraries) this device is configured to sync from. Empty list means
@@ -3429,6 +3625,7 @@ export class DeviceSyncService {
     getDatabase()
       .prepare(`UPDATE devices SET has_rockbox = ? WHERE id = ?`)
       .run(hasRockbox, row.id)
+    this.invalidateDeviceVersionsCache(row.id)
     return { ...row, has_rockbox: hasRockbox }
   }
 
@@ -4018,11 +4215,10 @@ export class DeviceSyncService {
       sizeBytes: cloud.cloudSizeBytes,
       filename: track.filename,
       dateModified: track.date_modified,
-      downloadInto: buffer => client.fetchFullIntoBuffer({
+      downloadChunks: () => client.downloadChunks({
         driveId: cloud.cloudRef.driveId,
         itemId: cloud.cloudRef.itemId,
         sizeBytes: cloud.cloudSizeBytes,
-        buffer,
       }),
     }, run)
   }
@@ -4408,6 +4604,7 @@ export class DeviceSyncService {
         machine.syncBase = validateSyncBase(freshRow.sync_base)
         await writeYamlFile(machinePath, machine)
       }
+      this.invalidateDeviceVersionsCache(row.id)
       this.setPortableState(row.id, true, null)
     } catch (err) {
       const wrapped = this.syncPortableWriteError(err)

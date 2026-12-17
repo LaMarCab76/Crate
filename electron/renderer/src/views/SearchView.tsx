@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { Album, Artist } from '@shared/types/library'
 import type { SearchResultsPayload } from '@shared/types/ipc-contract'
 import type { DbTrack } from '@shared/types/db'
@@ -6,6 +6,10 @@ import { Artwork } from '@renderer/components/Artwork'
 import { useAlbumActions } from '@renderer/components/MediaActions'
 import { TrackTable } from '@renderer/components/TrackTable'
 import { dbToUiAlbum, dbToUiArtist, dbToUiTrack } from '@renderer/stores/adapters'
+
+const SEARCH_RESULT_LIMIT = 20
+const ALBUM_TRACK_BATCH_SIZE = 4
+const MAX_ALBUM_TRACK_FETCHES = 12
 
 interface Props {
   query: string
@@ -34,15 +38,33 @@ export function SearchView({ query, onSelectAlbum, onSelectArtist }: Props) {
     setError(null)
     const handle = window.setTimeout(async () => {
       try {
-        const res = await window.api.library.search(trimmed, 20)
-        const albumTrackResults = await Promise.allSettled(
-          res.albums.map(async album => [album.id, await window.api.library.albumTracks(album.id)] as const),
-        )
-        const albumTrackPairs = albumTrackResults.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+        const res = await window.api.library.search(trimmed, SEARCH_RESULT_LIMIT)
+        if (canceled) return
+
+        // Show search hits immediately instead of blocking on every album's tracklist IPC.
+        setResults(res)
+        setAlbumTracks({})
+        setLoading(false)
+
+        const albumsToHydrate = res.albums.slice(0, MAX_ALBUM_TRACK_FETCHES)
+        if (albumsToHydrate.length === 0) return
+
+        const albumTrackPairs: Array<readonly [number, DbTrack[]]> = []
+        let failedCount = 0
+        for (let i = 0; i < albumsToHydrate.length; i += ALBUM_TRACK_BATCH_SIZE) {
+          if (canceled) return
+          const batch = albumsToHydrate.slice(i, i + ALBUM_TRACK_BATCH_SIZE)
+          const batchResults = await Promise.allSettled(
+            batch.map(async album => [album.id, await window.api.library.albumTracks(album.id)] as const),
+          )
+          for (const result of batchResults) {
+            if (result.status === 'fulfilled') albumTrackPairs.push(result.value)
+            else failedCount += 1
+          }
+        }
         if (!canceled) {
-          setResults(res)
           setAlbumTracks(Object.fromEntries(albumTrackPairs))
-          if (albumTrackPairs.length !== res.albums.length) {
+          if (failedCount > 0) {
             setError('Algunos álbumes no pudieron completar sus pistas; se muestran los demás resultados.')
           }
         }
@@ -60,9 +82,12 @@ export function SearchView({ query, onSelectAlbum, onSelectArtist }: Props) {
     }
   }, [query])
 
-  const tracks = results.tracks.map(dbToUiTrack)
-  const albums = results.albums.map(a => dbToUiAlbum(a, (albumTracks[a.id] ?? []).map(dbToUiTrack)))
-  const artists = results.artists.map(a => dbToUiArtist(a))
+  const tracks = useMemo(() => results.tracks.map(dbToUiTrack), [results.tracks])
+  const albums = useMemo(
+    () => results.albums.map(a => dbToUiAlbum(a, (albumTracks[a.id] ?? []).map(dbToUiTrack))),
+    [results.albums, albumTracks],
+  )
+  const artists = useMemo(() => results.artists.map(a => dbToUiArtist(a)), [results.artists])
 
   return (
     <div className="search-page">
@@ -102,7 +127,7 @@ export function SearchView({ query, onSelectAlbum, onSelectArtist }: Props) {
                     role="button"
                     tabIndex={0}
                   >
-                    <div className="art"><Artwork album={al} /></div>
+                    <div className="art"><Artwork album={al} size={220} /></div>
                     <div className="ti">{al.title}</div>
                     <div className="su">{al.artist}</div>
                   </div>
@@ -129,7 +154,7 @@ export function SearchView({ query, onSelectAlbum, onSelectArtist }: Props) {
                     tabIndex={0}
                   >
                     <div className="art" style={{ borderRadius: '50%', overflow: 'hidden' }}>
-                      <Artwork album={{ seed: ar.seed, palette: ar.palette, pattern: ar.pattern }} />
+                      <Artwork album={ar} size={120} />
                     </div>
                     <div className="ti" style={{ textAlign: 'center' }}>{ar.name}</div>
                   </div>

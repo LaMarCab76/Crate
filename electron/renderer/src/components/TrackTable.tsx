@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import type { Track } from '@shared/types/library'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import type { Album, Track } from '@shared/types/library'
 import { useVirtualRows } from '@renderer/utils/useVirtualRows'
 import { Artwork } from './Artwork'
 import { CodecStrip } from './CodecStrip'
@@ -9,14 +9,34 @@ import { fmtFileSize, fmtTime } from '@renderer/utils/format'
 import {
   TRACK_DELETE_ROW_EASE,
   TRACK_DELETE_ROW_MS,
-  useAlbums,
+  toggleTrackFavorite,
   useDeletingTrackIds,
+  useLibraryStore,
 } from '@renderer/stores/libraryStore'
-import { toggleTrackFavorite } from '@renderer/stores/libraryStore'
+import { useTweakStore } from '@renderer/stores/settingsStore'
 import { useQueueStore } from '@renderer/stores/queueStore'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
 import { useTrackActions } from './MediaActions'
 import { SourceBadge } from './SourceBadge'
+
+const VIRTUALIZE_ROW_THRESHOLD = 40
+const EMPTY_ALBUMS: Album[] = []
+const EMPTY_ALBUM_MAP = new Map<string, Album>()
+const albumByIdCache = new WeakMap<Album[], Map<string, Album>>()
+
+function getAlbumByIdMap(albums: Album[]): Map<string, Album> {
+  if (albums.length === 0) return EMPTY_ALBUM_MAP
+  let map = albumByIdCache.get(albums)
+  if (!map) {
+    map = new Map<string, Album>()
+    for (let i = 0; i < albums.length; i++) {
+      const album = albums[i]
+      map.set(album.id, album)
+    }
+    albumByIdCache.set(albums, map)
+  }
+  return map
+}
 
 export interface TrackTableProps {
   tracks: Track[]
@@ -76,7 +96,7 @@ function buildDiscTrackGroups(tracks: Track[]): DiscTrackGroup[] {
 }
 
 export function DiscGroupedTrackTable({ tracks, ...props }: TrackTableProps) {
-  const groups = buildDiscTrackGroups(tracks)
+  const groups = useMemo(() => buildDiscTrackGroups(tracks), [tracks])
   if (groups.length === 0) return <TrackTable tracks={tracks} {...props} />
 
   return (
@@ -95,6 +115,155 @@ export function DiscGroupedTrackTable({ tracks, ...props }: TrackTableProps) {
   )
 }
 
+interface TrackRowProps {
+  track: Track
+  index: number
+  isCurrent: boolean
+  isPlaying: boolean
+  isDeleting: boolean
+  album?: Album
+  showArt: boolean
+  showAlbum: boolean
+  showFmt: boolean
+  showSize: boolean
+  showPlays: boolean
+  showPath: boolean
+  showTrackNo: boolean
+  showSource: boolean
+  showRefreshAction: boolean
+  registerRowRef: (dbId: number, el: HTMLTableRowElement | null) => void
+  onContextMenu: (e: ReactMouseEvent<HTMLTableRowElement>, track: Track) => void
+  onPlayTrack: (track: Track) => void
+  onTogglePlay: () => void
+  onRefreshMetadata: (track: Track) => void
+}
+
+const TrackRow = memo(function TrackRow({
+  track: t,
+  index,
+  isCurrent,
+  isPlaying,
+  isDeleting,
+  album,
+  showArt,
+  showAlbum,
+  showFmt,
+  showSize,
+  showPlays,
+  showPath,
+  showTrackNo,
+  showSource,
+  showRefreshAction,
+  registerRowRef,
+  onContextMenu,
+  onPlayTrack,
+  onTogglePlay,
+  onRefreshMetadata,
+}: TrackRowProps) {
+  const dbId = t.dbId
+  const rowRef = useCallback((el: HTMLTableRowElement | null) => {
+    if (dbId != null) registerRowRef(dbId, el)
+  }, [dbId, registerRowRef])
+
+  const pathValue = t.path ?? ''
+  const canRefresh = dbId != null && t.provider !== 'onedrive'
+  const displayTrackNumber = showTrackNo ? (t.no || index + 1) : null
+  const className = isCurrent
+    ? (isDeleting ? 'playing deleting' : 'playing')
+    : (isDeleting ? 'deleting' : '')
+
+  return (
+    <tr
+      ref={rowRef}
+      className={className}
+      onContextMenu={e => onContextMenu(e, t)}
+      onDoubleClick={() => onPlayTrack(t)}
+    >
+      <td className={`num${!isCurrent && dbId != null ? ' has-like' : ''}`}>
+        {isCurrent ? (
+          // Now playing: live EQ bars (pause on hover) or a play button
+          // while paused.
+          <button
+            type="button"
+            className="tbl-icon-btn track-now"
+            title={isPlaying ? 'Pause' : 'Play'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            onClick={e => {
+              e.stopPropagation()
+              onTogglePlay()
+            }}
+            onDoubleClick={e => e.stopPropagation()}
+          >
+            {isPlaying ? (
+              <>
+                <EQBars />
+                {/* Wrapped: Icon sets an inline display, so the
+                    hover swap toggles this span instead. */}
+                <span className="track-now-pause"><Icon name="pause" size={13} /></span>
+              </>
+            ) : (
+              <Icon name="play" size={13} />
+            )}
+          </button>
+        ) : (
+          <>
+            <span className="track-index">{displayTrackNumber}</span>
+            {dbId != null && (
+              <button
+                type="button"
+                className="tbl-icon-btn track-like"
+                onClick={e => {
+                  e.stopPropagation()
+                  void toggleTrackFavorite(dbId, !t.loved)
+                }}
+                onDoubleClick={e => e.stopPropagation()}
+                title={t.loved ? 'Remove from favorites' : 'Mark as favorite'}
+              >
+                <Icon name={t.loved ? 'heartF' : 'heart'} size={13} />
+              </button>
+            )}
+          </>
+        )}
+      </td>
+      {showArt && (
+        <td className="art">
+          <div className="mini-art">
+            <Artwork album={album} size={64} radius={0} />
+          </div>
+        </td>
+      )}
+      <td className="title">
+        <span className="title-main">{t.t}</span>
+        {showAlbum && <span className="title-sub">{t.artist}</span>}
+      </td>
+      {showAlbum && <td className="sec">{t.albumTitle}</td>}
+      {showPath && <td className="path" title={t.path}>{pathValue}</td>}
+      {showSource && <td className="source"><SourceBadge folderId={t.folderId} provider={t.provider} compact /></td>}
+      {showPlays && <td className="plays">{t.plays}</td>}
+      {showFmt && <td className="fmt"><CodecStrip track={t} compact /></td>}
+      {showSize && <td className="size">{fmtFileSize(t.fileSize)}</td>}
+      <td className="dur">{fmtTime(t.d)}</td>
+      {showRefreshAction && (
+        <td className="actions">
+          <button
+            type="button"
+            className="tbl-icon-btn"
+            onClick={e => {
+              e.stopPropagation()
+              if (canRefresh) onRefreshMetadata(t)
+            }}
+            onDoubleClick={e => e.stopPropagation()}
+            title="Actualizar metadatos"
+            disabled={!canRefresh}
+          >
+            <Icon name="rotate" size={13} />
+          </button>
+        </td>
+      )}
+    </tr>
+  )
+})
+
 export function TrackTable({
   tracks,
   playbackTracks = tracks,
@@ -109,7 +278,12 @@ export function TrackTable({
   compact = false,
   onRefreshMetadata,
 }: TrackTableProps) {
-  const albums = useAlbums()
+  // Only subscribe to albums and build the lookup map when artwork is shown.
+  const albums = useLibraryStore(s => (showArt ? s.albums : EMPTY_ALBUMS))
+  const albumById = useMemo(
+    () => (showArt ? getAlbumByIdMap(albums) : EMPTY_ALBUM_MAP),
+    [showArt, albums],
+  )
   const deletingIds = useDeletingTrackIds()
   const rowRefs = useRef(new Map<number, HTMLTableRowElement>())
   const animatedRowsRef = useRef(new Map<number, { row: HTMLTableRowElement; cells: HTMLTableCellElement[] }>())
@@ -216,20 +390,41 @@ export function TrackTable({
     }
   }, [deletingIds])
 
-  // O(1) album lookups instead of an albums.find() scan per rendered row.
-  const albumById = useMemo(() => {
-    const m = new Map<string, (typeof albums)[number]>()
-    for (const a of albums) m.set(a.id, a)
-    return m
-  }, [albums])
   const playNow = useQueueStore(s => s.playNow)
   const togglePlay = useQueueStore(s => s.togglePlay)
-  const currentTrack = usePlaybackStore(s => s.currentTrack)
-  const status = usePlaybackStore(s => s.status)
-  const playingId = currentTrack?.id
-  const playing = status === 'playing'
+  const playingId = usePlaybackStore(s => s.currentTrack?.id)
+  const playing = usePlaybackStore(s => s.status === 'playing')
   const showRefreshAction = onRefreshMetadata != null
   const trackActions = useTrackActions()
+
+  // Stabilize handlers so React.memo on TrackRow never busts across renders.
+  const playbackTracksRef = useRef(playbackTracks)
+  playbackTracksRef.current = playbackTracks
+  const openTrackMenuRef = useRef(trackActions.openTrackMenu)
+  openTrackMenuRef.current = trackActions.openTrackMenu
+  const refreshMetadataRef = useRef(onRefreshMetadata)
+  refreshMetadataRef.current = onRefreshMetadata
+
+  const registerRowRef = useCallback((dbId: number, el: HTMLTableRowElement | null) => {
+    if (el) rowRefs.current.set(dbId, el)
+    else rowRefs.current.delete(dbId)
+  }, [])
+
+  const handleRowContextMenu = useCallback((e: ReactMouseEvent<HTMLTableRowElement>, track: Track) => {
+    openTrackMenuRef.current(e, track)
+  }, [])
+
+  const handlePlayTrack = useCallback((track: Track) => {
+    void playNow(track, playbackTracksRef.current)
+  }, [playNow])
+
+  const handleTogglePlay = useCallback(() => {
+    void togglePlay()
+  }, [togglePlay])
+
+  const handleRefreshMetadata = useCallback((track: Track) => {
+    refreshMetadataRef.current?.(track)
+  }, [])
 
   // Every row (and the sticky header) is its own CSS grid with this template,
   // so the column set stays aligned without table layout. The now-playing row
@@ -251,19 +446,46 @@ export function TrackTable({
     return { '--tbl-cols': columns.join(' ') } as CSSProperties
   }, [showArt, showAlbum, showPath, showSource, showPlays, showFmt, showSize, showRefreshAction])
 
-  // Row virtualization. Every row is the same height, so we measure one real
-  // row and replace off-screen rows with two spacer rows — keeping the
-  // scrollbar geometry and the sticky <thead> intact.
+  // Row virtualization. Small tables (<= 40 rows, e.g. album/artist listings)
+  // skip ResizeObserver and scroll listeners entirely. For larger tables we
+  // measure one real row once per density/viewport change (never on scroll).
+  const shouldVirtualize = tracks.length > VIRTUALIZE_ROW_THRESHOLD
+  const density = useTweakStore(s => (shouldVirtualize && !compact ? s.tweak.density : 'regular'))
   const [measuredRowH, setMeasuredRowH] = useState(0)
   const rowHeight = measuredRowH || (compact ? 40 : 56)
-  const { setBody, window: vwin } = useVirtualRows(tracks.length, rowHeight)
-  const measureRow = useCallback((el: HTMLTableRowElement | null) => {
-    if (!el) return
-    const h = el.offsetHeight
-    if (h > 0) setMeasuredRowH(prev => (prev === h ? prev : h))
-  }, [])
+  const { setBody: setVirtualBody, window: vwin } = useVirtualRows(
+    tracks.length,
+    rowHeight,
+    10,
+    shouldVirtualize,
+  )
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null)
+  const setBody = useCallback((el: HTMLTableSectionElement | null) => {
+    tbodyRef.current = el
+    setVirtualBody(el)
+  }, [setVirtualBody])
+
+  const hasTracks = tracks.length > 0
+  useEffect(() => {
+    if (!shouldVirtualize || !hasTracks) return
+    const measure = () => {
+      const tbody = tbodyRef.current
+      if (!tbody) return
+      const firstRow = tbody.querySelector<HTMLTableRowElement>('tr:not([aria-hidden])')
+      if (!firstRow) return
+      const h = firstRow.offsetHeight
+      if (h > 0) setMeasuredRowH(prev => (prev === h ? prev : h))
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [shouldVirtualize, hasTracks, compact, density])
+
   const colCount =
     3 + [showArt, showAlbum, showPath, showSource, showPlays, showFmt, showSize, showRefreshAction].filter(Boolean).length
+
+  const visibleTracks = shouldVirtualize ? tracks.slice(vwin.start, vwin.end) : tracks
+  const startIndex = shouldVirtualize ? vwin.start : 0
 
   return (
     <>
@@ -289,110 +511,34 @@ export function TrackTable({
               <td colSpan={colCount} style={{ height: vwin.padTop, padding: 0, border: 0 }} />
             </tr>
           )}
-          {tracks.slice(vwin.start, vwin.end).map((t, k) => {
-            const i = vwin.start + k
-            const isP = t.id === playingId
-            const album = showArt ? albumById.get(t.albumId) : undefined
-            const pathValue = t.path ?? ''
-            const canRefresh = t.dbId != null && t.provider !== 'onedrive'
-            const displayTrackNumber = showTrackNo ? (t.no || i + 1) : null
+          {visibleTracks.map((t, k) => {
+            const i = startIndex + k
+            const isCurrent = t.id === playingId
             const isDeleting = t.dbId != null && deletingIds.has(t.dbId)
             return (
-              <tr
-                ref={el => {
-                  if (k === 0) measureRow(el)
-                  if (t.dbId != null) {
-                    if (el) rowRefs.current.set(t.dbId, el)
-                    else rowRefs.current.delete(t.dbId)
-                  }
-                }}
+              <TrackRow
                 key={t.id}
-                className={[isP ? 'playing' : '', isDeleting ? 'deleting' : ''].filter(Boolean).join(' ')}
-                onContextMenu={e => trackActions.openTrackMenu(e, t)}
-                onDoubleClick={() => { void playNow(t, playbackTracks) }}
-              >
-                <td className={`num${!isP && t.dbId != null ? ' has-like' : ''}`}>
-                  {isP ? (
-                    // Now playing: live EQ bars (pause on hover) or a play button
-                    // while paused.
-                    <button
-                      type="button"
-                      className="tbl-icon-btn track-now"
-                      title={playing ? 'Pause' : 'Play'}
-                      aria-label={playing ? 'Pause' : 'Play'}
-                      onClick={e => {
-                        e.stopPropagation()
-                        void togglePlay()
-                      }}
-                      onDoubleClick={e => e.stopPropagation()}
-                    >
-                      {playing ? (
-                        <>
-                          <EQBars />
-                          {/* Wrapped: Icon sets an inline display, so the
-                              hover swap toggles this span instead. */}
-                          <span className="track-now-pause"><Icon name="pause" size={13} /></span>
-                        </>
-                      ) : (
-                        <Icon name="play" size={13} />
-                      )}
-                    </button>
-                  ) : (
-                    <>
-                      <span className="track-index">{displayTrackNumber}</span>
-                      {t.dbId != null && (
-                        <button
-                          type="button"
-                          className="tbl-icon-btn track-like"
-                          onClick={e => {
-                            e.stopPropagation()
-                            void toggleTrackFavorite(t.dbId!, !t.loved)
-                          }}
-                          onDoubleClick={e => e.stopPropagation()}
-                          title={t.loved ? 'Remove from favorites' : 'Mark as favorite'}
-                        >
-                          <Icon name={t.loved ? 'heartF' : 'heart'} size={13} />
-                        </button>
-                      )}
-                    </>
-                  )}
-                </td>
-                {showArt && (
-                  <td className="art">
-                    <div className="mini-art">
-                      <Artwork album={album} radius={0} />
-                    </div>
-                  </td>
-                )}
-                <td className="title">
-                  <span className="title-main">{t.t}</span>
-                  {showAlbum && <span className="title-sub">{t.artist}</span>}
-                </td>
-                {showAlbum && <td className="sec">{t.albumTitle}</td>}
-                {showPath && <td className="path" title={t.path}>{pathValue}</td>}
-                {showSource && <td className="source"><SourceBadge folderId={t.folderId} provider={t.provider} compact /></td>}
-                {showPlays && <td className="plays">{t.plays}</td>}
-                {showFmt && <td className="fmt"><CodecStrip track={t} compact /></td>}
-                {showSize && <td className="size">{fmtFileSize(t.fileSize)}</td>}
-                <td className="dur">{fmtTime(t.d)}</td>
-                {showRefreshAction && (
-                  <td className="actions">
-                    <button
-                      type="button"
-                      className="tbl-icon-btn"
-                      onClick={e => {
-                        e.stopPropagation()
-                        if (canRefresh) onRefreshMetadata(t)
-                      }}
-                      onDoubleClick={e => e.stopPropagation()}
-                      title="Actualizar metadatos"
-                      disabled={!canRefresh}
-                    >
-                      <Icon name="rotate" size={13} />
-                    </button>
-                  </td>
-                )}
-              </tr>
+                track={t}
+                index={i}
+                isCurrent={isCurrent}
+                isPlaying={isCurrent && playing}
+                isDeleting={isDeleting}
+                album={showArt ? albumById.get(t.albumId) : undefined}
+                showArt={showArt}
+                showAlbum={showAlbum}
+                showFmt={showFmt}
+                showSize={showSize}
+                showPlays={showPlays}
+                showPath={showPath}
+                showTrackNo={showTrackNo}
+                showSource={showSource}
+                showRefreshAction={showRefreshAction}
+                registerRowRef={registerRowRef}
+                onContextMenu={handleRowContextMenu}
+                onPlayTrack={handlePlayTrack}
+                onTogglePlay={handleTogglePlay}
+                onRefreshMetadata={handleRefreshMetadata}
+              />
             )
           })}
           {vwin.padBottom > 0 && (

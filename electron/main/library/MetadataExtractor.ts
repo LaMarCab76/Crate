@@ -3,8 +3,14 @@ import { basename, extname } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { saveArtwork, type ArtworkSaveResult } from './ArtworkCache.ts'
 
+export interface PrecomputedFileStat {
+  size: number
+  mtimeMs: number
+}
+
 export interface ReadTrackMetadataOptions {
   artwork?: boolean
+  fileStat?: PrecomputedFileStat
 }
 
 export interface TrackMetadata {
@@ -113,7 +119,17 @@ export async function readTrackMetadata(
   filePath: string,
   options: ReadTrackMetadataOptions = {},
 ): Promise<TrackMetadata> {
-  const stats = await stat(filePath)
+  const precomputed = options.fileStat
+  let fileSize: number
+  let dateModified: string
+  if (precomputed && Number.isFinite(precomputed.size) && Number.isFinite(precomputed.mtimeMs)) {
+    fileSize = precomputed.size
+    dateModified = new Date(precomputed.mtimeMs).toISOString()
+  } else {
+    const stats = await stat(filePath)
+    fileSize = stats.size
+    dateModified = stats.mtime.toISOString()
+  }
   const filename = basename(filePath)
   const fallbackTitle = filename.replace(/\.[^.]+$/, '')
   const readArtwork = shouldReadEmbeddedArtwork(options)
@@ -141,7 +157,10 @@ export async function readTrackMetadata(
   if (readArtwork && pictures && pictures.length > 0) {
     const p = pictures[0]
     try {
-      artwork = saveArtwork(Buffer.from(p.data), p.format)
+      const picBuffer = Buffer.isBuffer(p.data)
+        ? p.data
+        : Buffer.from(p.data.buffer, p.data.byteOffset, p.data.byteLength)
+      artwork = saveArtwork(picBuffer, p.format)
     } catch (err) {
       console.warn(`[metadata] artwork save failed for ${filePath}:`, (err as Error).message)
     }
@@ -166,10 +185,10 @@ export async function readTrackMetadata(
     sampleRate: format.sampleRate ?? null,
     bitDepth: format.bitsPerSample ?? null,
     channels: format.numberOfChannels ?? null,
-    fileSize: stats.size,
+    fileSize,
     bpm: parseBpm(common.bpm),
     musicalKey,
-    dateModified: stats.mtime.toISOString(),
+    dateModified,
     artwork,
     replayGainTrack: parseGainDb(common.replaygain_track_gain?.dB?.toString()),
     replayGainAlbum: parseGainDb(common.replaygain_album_gain?.dB?.toString()),

@@ -1,7 +1,9 @@
 import {
+  memo,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -9,7 +11,6 @@ import {
 } from 'react'
 import type {
   DuplicateAuditionSide,
-  DuplicateAuditionState,
   DuplicateCandidateDetail,
   DuplicateCandidateSummary,
   DuplicateKeepBothReason,
@@ -20,6 +21,7 @@ import { Icon } from '@renderer/components/Icon'
 import { ModalShell } from '@renderer/components/ModalShell'
 import { useDuplicateStore } from '@renderer/stores/duplicateStore'
 import { fmtFileSize, fmtTime } from '@renderer/utils/format'
+import { findScrollParent, useVirtualRows } from '@renderer/utils/useVirtualRows'
 import {
   DUPLICATE_ACOUSTIC_LABELS,
   DUPLICATE_EDITORIAL_LABELS,
@@ -34,6 +36,9 @@ import {
   filterDuplicateSegments,
   type DuplicateSegmentFilter,
 } from '@renderer/utils/duplicateReview'
+
+const VIRTUALIZE_DUPLICATE_LIST_THRESHOLD = 30
+const DEFAULT_CANDIDATE_ROW_HEIGHT = 78
 
 type TrackFieldKey = 'album' | 'albumArtist' | 'edition' | 'year' | 'duration' | 'track' | 'quality' | 'size' | 'location' | 'path'
 
@@ -82,27 +87,133 @@ function scoreText(score: number): string {
   return `${duplicateSimilarityPercent(score)}%`
 }
 
-function TrackArtwork({ track }: { track: DuplicateTrackView }) {
+const TrackArtwork = memo(function TrackArtwork({ track }: { track: DuplicateTrackView }) {
   const src = duplicateArtworkSrc(track.artworkPath)
   return src ? (
-    <img className="duplicate-track-art" src={src} alt={`Carátula de ${track.album}`} />
+    <img className="duplicate-track-art" src={`${src}?w=256`} alt={`Carátula de ${track.album}`} decoding="async" />
   ) : (
     <div className="duplicate-track-art duplicate-track-art-placeholder" aria-hidden="true">
       <Icon name="album" size={34} />
     </div>
   )
-}
+})
 
-function DuplicateListArtwork({ track }: { track: DuplicateTrackView }) {
+const DuplicateListArtwork = memo(function DuplicateListArtwork({ track }: { track: DuplicateTrackView }) {
   const src = duplicateArtworkSrc(track.artworkPath)
   return src ? (
-    <img className="duplicate-list-art" src={src} alt="" />
+    <img className="duplicate-list-art" src={`${src}?w=256`} alt="" loading="lazy" decoding="async" />
   ) : (
     <span className="duplicate-list-art duplicate-list-art-placeholder" aria-hidden="true">
       <Icon name="album" size={20} />
     </span>
   )
+})
+
+interface DuplicateCandidateRowProps {
+  candidate: DuplicateCandidateSummary
+  index: number
+  isOpening: boolean
+  isResolving: boolean
+  selectedSide: DuplicateAuditionSide | null
+  locked: boolean
+  onOpen: (candidateId: string) => void
+  onKeep: (candidateId: string, side: DuplicateAuditionSide) => void
 }
+
+const DuplicateCandidateRow = memo(function DuplicateCandidateRow({
+  candidate,
+  index,
+  isOpening,
+  isResolving,
+  selectedSide,
+  locked,
+  onOpen,
+  onKeep,
+}: DuplicateCandidateRowProps) {
+  return (
+    <li
+      className={`duplicate-candidate-row ${isOpening ? 'is-opening' : ''} ${isResolving ? 'is-resolving' : ''}`}
+      aria-busy={isOpening || isResolving}
+      onClick={event => {
+        if (locked || (event.target as HTMLElement).closest('button')) return
+        onOpen(candidate.id)
+      }}
+    >
+      <span className="duplicate-list-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+      <div className="duplicate-list-track-cell">
+        <button
+          type="button"
+          className={`duplicate-list-track-choice ${selectedSide === 'left' ? 'is-selected' : ''}`}
+          data-list-action="keep-left"
+          onClick={() => onKeep(candidate.id, 'left')}
+          disabled={locked}
+          aria-pressed={selectedSide === 'left'}
+          aria-haspopup="dialog"
+          aria-label={`Conservar ${candidate.left.title}, de ${candidate.left.album || 'álbum desconocido'}, y enviar ${candidate.right.title}, de ${candidate.right.album || 'álbum desconocido'}, a la Papelera`}
+        >
+          <span className="duplicate-list-artwork">
+            <DuplicateListArtwork track={candidate.left} />
+            {selectedSide === 'left' && (
+              <span className="duplicate-list-selection-mark" aria-hidden="true">
+                <Icon name="check" size={11} />
+              </span>
+            )}
+          </span>
+          <span className="duplicate-list-track-copy">
+            <strong>{candidate.left.title}</strong>
+            <span>{candidate.left.artist}</span>
+            <small>{candidate.left.album || 'Álbum desconocido'} · {fmtTime(candidate.left.duration)}</small>
+          </span>
+        </button>
+      </div>
+      <span className="duplicate-list-relation">
+        <strong>{scoreText(candidate.similarity)}</strong>
+        <span>{DUPLICATE_ACOUSTIC_LABELS[candidate.acousticRelation]}</span>
+        <small>{DUPLICATE_EDITORIAL_LABELS[candidate.editorialRelation]}</small>
+      </span>
+      <div className="duplicate-list-track-cell recommended">
+        <button
+          type="button"
+          className={`duplicate-list-track-choice recommended ${selectedSide === 'right' ? 'is-selected' : ''}`}
+          data-list-action="keep-right"
+          onClick={() => onKeep(candidate.id, 'right')}
+          disabled={locked}
+          aria-pressed={selectedSide === 'right'}
+          aria-haspopup="dialog"
+          aria-label={`Conservar ${candidate.right.title}, de ${candidate.right.album || 'álbum desconocido'}, la opción recomendada, y enviar ${candidate.left.title}, de ${candidate.left.album || 'álbum desconocido'}, a la Papelera`}
+        >
+          <span className="duplicate-list-artwork">
+            <DuplicateListArtwork track={candidate.right} />
+            {selectedSide === 'right' && (
+              <span className="duplicate-list-selection-mark" aria-hidden="true">
+                <Icon name="check" size={11} />
+              </span>
+            )}
+          </span>
+          <span className="duplicate-list-track-copy">
+            <span className="duplicate-list-keeper">Recomendado</span>
+            <strong>{candidate.right.title}</strong>
+            <span>{candidate.right.artist}</span>
+            <small>{candidate.right.album || 'Álbum desconocido'} · {fmtTime(candidate.right.duration)}</small>
+          </span>
+        </button>
+      </div>
+      <button
+        type="button"
+        className="duplicate-list-open-action"
+        data-candidate-id={candidate.id}
+        data-list-action="open"
+        onClick={() => onOpen(candidate.id)}
+        disabled={locked}
+        aria-label={`Abrir comparación de ${candidate.left.title} y ${candidate.right.title}, ${scoreText(candidate.similarity)} de similitud`}
+      >
+        {isOpening || isResolving
+          ? <Icon name="loader" size={14} className="duplicate-spin" />
+          : <Icon name="chevR" size={14} />}
+      </button>
+    </li>
+  )
+})
 
 function DuplicateCandidateList({
   candidates,
@@ -125,6 +236,44 @@ function DuplicateCandidateList({
 }) {
   const openingId = opening ? candidates[selectedIndex]?.id : null
   const locked = opening || Boolean(resolvingCandidateId)
+
+  const shouldVirtualize = candidates.length > VIRTUALIZE_DUPLICATE_LIST_THRESHOLD
+  const [measuredRowH, setMeasuredRowH] = useState(0)
+  const rowHeight = measuredRowH || DEFAULT_CANDIDATE_ROW_HEIGHT
+  const { setBody: setVirtualBody, window: vwin } = useVirtualRows(
+    candidates.length,
+    rowHeight,
+    8,
+    shouldVirtualize,
+  )
+  const olRef = useRef<HTMLOListElement | null>(null)
+  const setListBody = useCallback((el: HTMLOListElement | null) => {
+    olRef.current = el
+    setVirtualBody(el)
+  }, [setVirtualBody])
+
+  const hasCandidates = candidates.length > 0
+  useEffect(() => {
+    if (!shouldVirtualize || !hasCandidates) return
+    const measure = () => {
+      const list = olRef.current
+      if (!list) return
+      const firstRow = list.querySelector<HTMLLIElement>('.duplicate-candidate-row')
+      if (!firstRow) return
+      const h = firstRow.offsetHeight
+      if (h > 0) setMeasuredRowH(prev => (prev === h ? prev : h))
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [shouldVirtualize, hasCandidates])
+
+  const onOpenRef = useRef(onOpen)
+  onOpenRef.current = onOpen
+  const onKeepRef = useRef(onKeep)
+  onKeepRef.current = onKeep
+  const handleOpen = useCallback((id: string) => { onOpenRef.current(id) }, [])
+  const handleKeep = useCallback((id: string, side: DuplicateAuditionSide) => { onKeepRef.current(id, side) }, [])
 
   const handleListKeyDown = (event: ReactKeyboardEvent<HTMLOListElement>) => {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
@@ -152,6 +301,9 @@ function DuplicateCandidateList({
       ?.focus()
   }
 
+  const visibleCandidates = shouldVirtualize ? candidates.slice(vwin.start, vwin.end) : candidates
+  const startIndex = shouldVirtualize ? vwin.start : 0
+
   return (
     <section ref={listRef} className="duplicate-candidate-list-panel" aria-labelledby="duplicate-list-title" aria-busy={locked}>
       <header className="duplicate-list-head">
@@ -171,108 +323,94 @@ function DuplicateCandidateList({
         <span>Recomendado conservar</span>
         <span />
       </div>
-      <ol className="duplicate-candidate-list" onKeyDown={handleListKeyDown}>
-        {candidates.map((candidate, index) => {
+      <ol className="duplicate-candidate-list" ref={setListBody} onKeyDown={handleListKeyDown}>
+        {vwin.padTop > 0 && (
+          <li aria-hidden="true" role="presentation" style={{ height: vwin.padTop, border: 0, padding: 0, minHeight: 0 }} />
+        )}
+        {visibleCandidates.map((candidate, k) => {
+          const index = startIndex + k
           const isOpening = candidate.id === openingId
           const isResolving = candidate.id === resolvingCandidateId
           const selectedSide = selectedChoice?.candidateId === candidate.id
             ? selectedChoice.side
             : null
           return (
-            <li
+            <DuplicateCandidateRow
               key={candidate.id}
-              className={`duplicate-candidate-row ${isOpening ? 'is-opening' : ''} ${isResolving ? 'is-resolving' : ''}`}
-              aria-busy={isOpening || isResolving}
-              onClick={event => {
-                if (locked || (event.target as HTMLElement).closest('button')) return
-                onOpen(candidate.id)
-              }}
-            >
-              <span className="duplicate-list-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
-              <div className="duplicate-list-track-cell">
-                <button
-                  type="button"
-                  className={`duplicate-list-track-choice ${selectedSide === 'left' ? 'is-selected' : ''}`}
-                  data-list-action="keep-left"
-                  onClick={() => onKeep(candidate.id, 'left')}
-                  disabled={locked}
-                  aria-pressed={selectedSide === 'left'}
-                  aria-haspopup="dialog"
-                  aria-label={`Conservar ${candidate.left.title}, de ${candidate.left.album || 'álbum desconocido'}, y enviar ${candidate.right.title}, de ${candidate.right.album || 'álbum desconocido'}, a la Papelera`}
-                >
-                  <span className="duplicate-list-artwork">
-                    <DuplicateListArtwork track={candidate.left} />
-                    {selectedSide === 'left' && (
-                      <span className="duplicate-list-selection-mark" aria-hidden="true">
-                        <Icon name="check" size={11} />
-                      </span>
-                    )}
-                  </span>
-                  <span className="duplicate-list-track-copy">
-                    <strong>{candidate.left.title}</strong>
-                    <span>{candidate.left.artist}</span>
-                    <small>{candidate.left.album || 'Álbum desconocido'} · {fmtTime(candidate.left.duration)}</small>
-                  </span>
-                </button>
-              </div>
-              <span className="duplicate-list-relation">
-                <strong>{scoreText(candidate.similarity)}</strong>
-                <span>{DUPLICATE_ACOUSTIC_LABELS[candidate.acousticRelation]}</span>
-                <small>{DUPLICATE_EDITORIAL_LABELS[candidate.editorialRelation]}</small>
-              </span>
-              <div className="duplicate-list-track-cell recommended">
-                <button
-                  type="button"
-                  className={`duplicate-list-track-choice recommended ${selectedSide === 'right' ? 'is-selected' : ''}`}
-                  data-list-action="keep-right"
-                  onClick={() => onKeep(candidate.id, 'right')}
-                  disabled={locked}
-                  aria-pressed={selectedSide === 'right'}
-                  aria-haspopup="dialog"
-                  aria-label={`Conservar ${candidate.right.title}, de ${candidate.right.album || 'álbum desconocido'}, la opción recomendada, y enviar ${candidate.left.title}, de ${candidate.left.album || 'álbum desconocido'}, a la Papelera`}
-                >
-                  <span className="duplicate-list-artwork">
-                    <DuplicateListArtwork track={candidate.right} />
-                    {selectedSide === 'right' && (
-                      <span className="duplicate-list-selection-mark" aria-hidden="true">
-                        <Icon name="check" size={11} />
-                      </span>
-                    )}
-                  </span>
-                  <span className="duplicate-list-track-copy">
-                    <span className="duplicate-list-keeper">Recomendado</span>
-                    <strong>{candidate.right.title}</strong>
-                    <span>{candidate.right.artist}</span>
-                    <small>{candidate.right.album || 'Álbum desconocido'} · {fmtTime(candidate.right.duration)}</small>
-                  </span>
-                </button>
-              </div>
-              <button
-                type="button"
-                className="duplicate-list-open-action"
-                data-candidate-id={candidate.id}
-                data-list-action="open"
-                onClick={() => onOpen(candidate.id)}
-                disabled={locked}
-                aria-label={`Abrir comparación de ${candidate.left.title} y ${candidate.right.title}, ${scoreText(candidate.similarity)} de similitud`}
-              >
-                {isOpening || isResolving
-                  ? <Icon name="loader" size={14} className="duplicate-spin" />
-                  : <Icon name="chevR" size={14} />}
-              </button>
-            </li>
+              candidate={candidate}
+              index={index}
+              isOpening={isOpening}
+              isResolving={isResolving}
+              selectedSide={selectedSide}
+              locked={locked}
+              onOpen={handleOpen}
+              onKeep={handleKeep}
+            />
           )
         })}
+        {vwin.padBottom > 0 && (
+          <li aria-hidden="true" role="presentation" style={{ height: vwin.padBottom, border: 0, padding: 0, minHeight: 0 }} />
+        )}
       </ol>
       <p className="duplicate-list-keyboard-hint">Usá ↑ y ↓ para recorrer la misma acción entre filas; cada elección requiere confirmación.</p>
     </section>
   )
 }
 
-function DuplicateTrackCard({
+// High-frequency audition progress subscription is isolated here so position
+// updates do not re-render DuplicateReviewView, track metadata tables, or the
+// candidate list.
+function DuplicateAuditionControls({
   side,
   track,
-  audition,
+  resolving,
+  onTogglePlay,
+  onSeek,
+}: {
+  side: DuplicateAuditionSide
+  track: DuplicateTrackView
+  resolving: boolean
+  onTogglePlay: (side: DuplicateAuditionSide) => void
+  onSeek: (side: DuplicateAuditionSide, position: number) => void
+}) {
+  const audition = useDuplicateStore(state => state.audition)
+  const active = audition.activeSide === side
+  const playing = active && audition.status === 'playing'
+  const position = side === 'left' ? audition.leftPositionSec : audition.rightPositionSec
+  const auditionDuration = side === 'left' ? audition.leftDurationSec : audition.rightDurationSec
+  const duration = auditionDuration || track.duration
+
+  return (
+    <div className="duplicate-audition-controls">
+      <button
+        type="button"
+        className={`duplicate-play ${playing ? 'playing' : ''}`}
+        onClick={() => onTogglePlay(side)}
+        disabled={audition.status === 'loading' || resolving}
+        aria-label={playing ? `Pausar ${track.title}` : `Escuchar ${track.title}`}
+      >
+        <Icon name={playing ? 'pause' : 'play'} size={13} />
+      </button>
+      <span className="duplicate-time">{fmtTime(position)}</span>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(duration, 0.1)}
+        step={0.1}
+        value={Math.min(position, Math.max(duration, 0.1))}
+        onChange={event => onSeek(side, Number(event.target.value))}
+        aria-label={`Posición de ${track.title}`}
+        aria-valuetext={`${fmtTime(position)} de ${fmtTime(duration)}`}
+        disabled={audition.status === 'loading' || resolving}
+      />
+      <span className="duplicate-time">{fmtTime(duration)}</span>
+    </div>
+  )
+}
+
+const DuplicateTrackCard = memo(function DuplicateTrackCard({
+  side,
+  track,
   changed,
   recommended,
   recommendationReasons,
@@ -283,7 +421,6 @@ function DuplicateTrackCard({
 }: {
   side: DuplicateAuditionSide
   track: DuplicateTrackView
-  audition: DuplicateAuditionState
   changed: Set<TrackFieldKey>
   recommended: boolean
   recommendationReasons: string[]
@@ -292,12 +429,8 @@ function DuplicateTrackCard({
   onSeek: (side: DuplicateAuditionSide, position: number) => void
   onTrash: (side: DuplicateAuditionSide) => void
 }) {
-  const active = audition.activeSide === side
-  const playing = active && audition.status === 'playing'
-  const position = side === 'left' ? audition.leftPositionSec : audition.rightPositionSec
-  const auditionDuration = side === 'left' ? audition.leftDurationSec : audition.rightDurationSec
-  const duration = auditionDuration || track.duration
-  const fields = trackFields(track)
+  const active = useDuplicateStore(state => state.audition.activeSide === side)
+  const fields = useMemo(() => trackFields(track), [track])
   const headingId = `duplicate-track-${side}-${track.id}`
 
   return (
@@ -327,30 +460,13 @@ function DuplicateTrackCard({
         </div>
       )}
 
-      <div className="duplicate-audition-controls">
-        <button
-          type="button"
-          className={`duplicate-play ${playing ? 'playing' : ''}`}
-          onClick={() => onTogglePlay(side)}
-          disabled={audition.status === 'loading' || resolving}
-          aria-label={playing ? `Pausar ${track.title}` : `Escuchar ${track.title}`}
-        >
-          <Icon name={playing ? 'pause' : 'play'} size={13} />
-        </button>
-        <span className="duplicate-time">{fmtTime(position)}</span>
-        <input
-          type="range"
-          min={0}
-          max={Math.max(duration, 0.1)}
-          step={0.1}
-          value={Math.min(position, Math.max(duration, 0.1))}
-          onChange={event => onSeek(side, Number(event.target.value))}
-          aria-label={`Posición de ${track.title}`}
-          aria-valuetext={`${fmtTime(position)} de ${fmtTime(duration)}`}
-          disabled={audition.status === 'loading' || resolving}
-        />
-        <span className="duplicate-time">{fmtTime(duration)}</span>
-      </div>
+      <DuplicateAuditionControls
+        side={side}
+        track={track}
+        resolving={resolving}
+        onTogglePlay={onTogglePlay}
+        onSeek={onSeek}
+      />
 
       <dl className="duplicate-track-facts">
         {fields.map(field => (
@@ -369,21 +485,24 @@ function DuplicateTrackCard({
       </footer>
     </article>
   )
-}
+})
 
 function DuplicateTimeline({
   detail,
-  audition,
-  disabled,
+  resolving,
   onCompare,
 }: {
   detail: DuplicateCandidateDetail
-  audition: DuplicateAuditionState
-  disabled: boolean
+  resolving: boolean
   onCompare: (index: number) => void
 }) {
   const [filter, setFilter] = useState<DuplicateSegmentFilter>('all')
   const [selectedIndex, setSelectedIndex] = useState(0)
+  const auditionLoading = useDuplicateStore(state => state.audition.status === 'loading')
+  const comparingSegmentIndex = useDuplicateStore(state =>
+    state.audition.status === 'playing' ? state.audition.comparingSegmentIndex : null,
+  )
+  const disabled = resolving || auditionLoading
   const timelineDuration = duplicateTimelineDuration(detail.segments)
   const visibleSegments = useMemo(
     () => filterDuplicateSegments(detail.segments, filter),
@@ -475,8 +594,8 @@ function DuplicateTimeline({
                 onClick={() => onCompare(selectedBackendIndex)}
                 disabled={disabled || selectedBackendIndex < 0}
               >
-                <Icon name={audition.comparingSegmentIndex === selectedBackendIndex && audition.status === 'playing' ? 'pause' : 'wave'} size={13} />
-                {audition.comparingSegmentIndex === selectedBackendIndex && audition.status === 'playing' ? 'Comparando…' : 'Comparar A/B'}
+                <Icon name={comparingSegmentIndex === selectedBackendIndex ? 'pause' : 'wave'} size={13} />
+                {comparingSegmentIndex === selectedBackendIndex ? 'Comparando…' : 'Comparar A/B'}
               </button>
             </div>
           )}
@@ -605,6 +724,20 @@ function TrashDialog({
   )
 }
 
+const EMPTY_REASONS: string[] = []
+
+function scrollCandidateIntoView(listPanel: HTMLElement | null, index: number): void {
+  if (!listPanel || index < 0) return
+  const list = listPanel.querySelector<HTMLElement>('.duplicate-candidate-list')
+  if (!list) return
+  const scroller = findScrollParent(list)
+  if (!scroller) return
+  const firstRow = list.querySelector<HTMLElement>('.duplicate-candidate-row')
+  const rowHeight = firstRow?.offsetHeight || DEFAULT_CANDIDATE_ROW_HEIGHT
+  const listOffsetTop = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+  scroller.scrollTop = Math.max(0, listOffsetTop + index * rowHeight - scroller.clientHeight * 0.25)
+}
+
 export function DuplicateReviewView({ candidateId }: { candidateId?: string }) {
   const summary = useDuplicateStore(state => state.summary)
   const candidates = useDuplicateStore(state => state.candidates)
@@ -616,7 +749,6 @@ export function DuplicateReviewView({ candidateId }: { candidateId?: string }) {
   const resolvingCandidateId = useDuplicateStore(state => state.resolvingCandidateId)
   const error = useDuplicateStore(state => state.error)
   const notice = useDuplicateStore(state => state.notice)
-  const audition = useDuplicateStore(state => state.audition)
   const enter = useDuplicateStore(state => state.enter)
   const leave = useDuplicateStore(state => state.leave)
   const selectCandidate = useDuplicateStore(state => state.selectCandidate)
@@ -647,33 +779,89 @@ export function DuplicateReviewView({ candidateId }: { candidateId?: string }) {
     if (detail || !returnFocusCandidateRef.current) return
     const candidateToFocus = returnFocusCandidateRef.current
     returnFocusCandidateRef.current = null
+    let secondFrame = 0
     const frame = requestAnimationFrame(() => {
-      const button = Array.from(
+      const findButton = () => Array.from(
         listRef.current?.querySelectorAll<HTMLButtonElement>('[data-candidate-id]') ?? [],
       ).find(item => item.dataset.candidateId === candidateToFocus)
-      button?.focus()
+      const button = findButton()
+      if (button) {
+        button.focus()
+        return
+      }
+      const targetIdx = candidates.findIndex(item => item.id === candidateToFocus)
+      if (targetIdx >= 0) {
+        scrollCandidateIntoView(listRef.current, targetIdx)
+        secondFrame = requestAnimationFrame(() => {
+          findButton()?.focus()
+        })
+      }
     })
-    return () => cancelAnimationFrame(frame)
+    return () => {
+      cancelAnimationFrame(frame)
+      if (secondFrame) cancelAnimationFrame(secondFrame)
+    }
   }, [candidates, detail])
 
   useEffect(() => {
     if (detail || trashDecision || !postResolutionFocus) return
+    let secondFrame = 0
     const frame = requestAnimationFrame(() => {
-      const target = postResolutionFocus.candidateId
-        ? Array.from(
-            listRef.current?.querySelectorAll<HTMLButtonElement>('[data-candidate-id]') ?? [],
-          ).find(item => item.dataset.candidateId === postResolutionFocus.candidateId)
-        : emptyStateRef.current
-      target?.focus()
-      setPostResolutionFocus(null)
+      if (!postResolutionFocus.candidateId) {
+        emptyStateRef.current?.focus()
+        setPostResolutionFocus(null)
+        return
+      }
+      const findButton = () => Array.from(
+        listRef.current?.querySelectorAll<HTMLButtonElement>('[data-candidate-id]') ?? [],
+      ).find(item => item.dataset.candidateId === postResolutionFocus.candidateId)
+      const target = findButton()
+      if (target) {
+        target.focus()
+        setPostResolutionFocus(null)
+        return
+      }
+      const targetIdx = candidates.findIndex(item => item.id === postResolutionFocus.candidateId)
+      if (targetIdx >= 0) {
+        scrollCandidateIntoView(listRef.current, targetIdx)
+        secondFrame = requestAnimationFrame(() => {
+          findButton()?.focus()
+          setPostResolutionFocus(null)
+        })
+      } else {
+        setPostResolutionFocus(null)
+      }
     })
-    return () => cancelAnimationFrame(frame)
+    return () => {
+      cancelAnimationFrame(frame)
+      if (secondFrame) cancelAnimationFrame(secondFrame)
+    }
   }, [candidates, detail, postResolutionFocus, trashDecision])
 
   const changed = useMemo(
     () => detail ? changedFieldKeys(detail.left, detail.right) : new Set<TrackFieldKey>(),
     [detail],
   )
+  const handleTogglePlay = useCallback((side: DuplicateAuditionSide) => {
+    void togglePlay(side)
+  }, [togglePlay])
+  const handleSeek = useCallback((side: DuplicateAuditionSide, position: number) => {
+    void seek(side, position)
+  }, [seek])
+  const detailRef = useRef(detail)
+  detailRef.current = detail
+  const handleTrashDetail = useCallback((side: DuplicateAuditionSide) => {
+    const current = detailRef.current
+    if (!current) return
+    setDecisionError(null)
+    setTrashDecision({ candidate: current, trashSide: side, source: 'detail', listIndex: null })
+  }, [])
+  const handleCompareSegment = useCallback((index: number) => {
+    const currentAudition = useDuplicateStore.getState().audition
+    if (currentAudition.comparingSegmentIndex === index && currentAudition.status === 'playing') void pause()
+    else void compareSegment(index)
+  }, [compareSegment, pause])
+
   const progress = summary.progress
   const progressPercent = progress && progress.total > 0
     ? Math.min(100, Math.round((progress.completed / progress.total) * 100))
@@ -857,33 +1045,25 @@ export function DuplicateReviewView({ candidateId }: { candidateId?: string }) {
             <DuplicateTrackCard
               side="left"
               track={detail.left}
-              audition={audition}
               changed={changed}
               recommended={false}
-              recommendationReasons={[]}
+              recommendationReasons={EMPTY_REASONS}
               resolving={resolving}
-              onTogglePlay={side => { void togglePlay(side) }}
-              onSeek={(side, position) => { void seek(side, position) }}
-              onTrash={side => {
-                setDecisionError(null)
-                setTrashDecision({ candidate: detail, trashSide: side, source: 'detail', listIndex: null })
-              }}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onTrash={handleTrashDetail}
             />
             <div className="duplicate-versus" aria-hidden="true">A/B</div>
             <DuplicateTrackCard
               side="right"
               track={detail.right}
-              audition={audition}
               changed={changed}
               recommended
               recommendationReasons={detail.recommendationReasons}
               resolving={resolving}
-              onTogglePlay={side => { void togglePlay(side) }}
-              onSeek={(side, position) => { void seek(side, position) }}
-              onTrash={side => {
-                setDecisionError(null)
-                setTrashDecision({ candidate: detail, trashSide: side, source: 'detail', listIndex: null })
-              }}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onTrash={handleTrashDetail}
             />
           </div>
 
@@ -897,12 +1077,8 @@ export function DuplicateReviewView({ candidateId }: { candidateId?: string }) {
 
           <DuplicateTimeline
             detail={detail}
-            audition={audition}
-            disabled={resolving || audition.status === 'loading'}
-            onCompare={index => {
-              if (audition.comparingSegmentIndex === index && audition.status === 'playing') void pause()
-              else void compareSegment(index)
-            }}
+            resolving={resolving}
+            onCompare={handleCompareSegment}
           />
 
           {detail.evidence.length > 0 && (

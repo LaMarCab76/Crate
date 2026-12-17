@@ -10,7 +10,11 @@ import { registerDevicesChannel } from './ipc/devices-channel'
 import { registerUpdatesChannel } from './ipc/updates-channel'
 import { registerCloudChannel } from './ipc/cloud-channel'
 import { disposeLibraryLocationsChannel, registerLibraryLocationsChannel } from './ipc/library-locations-channel'
-import { disposeLibraryMigrationsChannel, registerLibraryMigrationsChannel } from './ipc/library-migrations-channel'
+import {
+  disposeLibraryMigrationsChannel,
+  ensureLibraryMigrationsProgressForwarding,
+  registerLibraryMigrationsChannel,
+} from './ipc/library-migrations-channel'
 import { disposeDuplicateChannel, registerDuplicateChannel } from './ipc/duplicate-channel'
 import { registerFolderCleanupChannel } from './ipc/folder-cleanup-channel'
 import { registerProtocolHandlers, registerProtocolSchemes } from './protocol'
@@ -33,7 +37,7 @@ import {
   scheduleMirrorsForSource,
   stopLibraryMirrorRuntime,
 } from './library-mirror/runtime'
-import { getLibraryMigrationService, stopLibraryMigrationRuntime } from './library-migration/runtime'
+import { stopLibraryMigrationRuntime } from './library-migration/runtime'
 import { setLibraryLocationLockDatabase } from './library-migration/locationLocks'
 import { getDuplicateResolutionService } from './duplicates/DuplicateResolutionService'
 import { getDuplicateDecisionPortableService } from './duplicates/DuplicateDecisionPortableService'
@@ -52,6 +56,31 @@ if (isolatedUserData) app.setPath('userData', resolve(isolatedUserData))
 let shutdownStarted = false
 let shutdownComplete = false
 let unsubscribeCloudMirror: (() => void) | null = null
+let startupDeferredScheduled = false
+let startupDeferredTriggered = false
+let appUpdateStarted = false
+const startupTimers = new Set<NodeJS.Timeout>()
+
+const STARTUP_FALLBACK_SHOW_MS = 3000
+const STARTUP_STAGE2_DELAY_MS = 400
+const STARTUP_STAGE3_DELAY_MS = 1500
+const STARTUP_DUPLICATES_DELAY_MS = 1500
+
+function scheduleStartupTimer(delayMs: number, fn: () => void): NodeJS.Timeout | null {
+  if (shutdownStarted) return null
+  const timer = setTimeout(() => {
+    startupTimers.delete(timer)
+    if (shutdownStarted) return
+    fn()
+  }, delayMs)
+  startupTimers.add(timer)
+  return timer
+}
+
+function cancelStartupTimers(): void {
+  for (const timer of startupTimers) clearTimeout(timer)
+  startupTimers.clear()
+}
 
 process.on('unhandledRejection', reason => {
   console.error('[main] unhandledRejection:', reason)
@@ -124,11 +153,18 @@ function createMainWindow(): BrowserWindow {
   trustIpcWindow(win, rendererEntryUrl())
   attachInterfaceWindow(win)
 
-  win.once('ready-to-show', () => win.show())
-  // Safety net: if the renderer crashes before first paint, ready-to-show
-  // never fires and the window stays hidden. In dev we force-show after a
-  // short delay so the resulting blank/error page is at least visible.
-  if (isDev) setTimeout(() => { if (!win.isVisible()) win.show() }, 1500)
+  const devShowTimer = isDev
+    ? scheduleStartupTimer(1500, () => {
+      if (!win.isDestroyed() && !win.isVisible()) win.show()
+    })
+    : null
+  win.once('ready-to-show', () => {
+    if (devShowTimer) {
+      clearTimeout(devShowTimer)
+      startupTimers.delete(devShowTimer)
+    }
+    if (!win.isDestroyed()) win.show()
+  })
 
   win.webContents.on('did-fail-load', (_e, code, desc, url) => {
     console.error(`[renderer] did-fail-load code=${code} desc=${desc} url=${url}`)
@@ -154,6 +190,7 @@ function createMainWindow(): BrowserWindow {
     }
   })
   win.webContents.on('console-message', (_e, level, message, line, src) => {
+    if (!isDev && level < 2) return
     const tag = level === 3 ? 'ERROR' : level === 2 ? 'WARN' : 'LOG'
     console.log(`[renderer:${tag}] ${src}:${line} — ${message}`)
   })
@@ -178,7 +215,103 @@ function createMainWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(async () => {
+function startDeferredBackgroundServices(): void {
+  // Stage 1 (immediately after ready-to-show): finish interrupted migrations
+  // and confirmed physical duplicate deletions before reconciliation or sync
+  // can misinterpret in-flight file moves/removals.
+  const recoveryPromise = (async () => {
+    try {
+      await ensureLibraryMigrationsProgressForwarding().recover()
+    } catch (err) {
+      console.error('[library-migration] startup recovery failed:', err)
+    }
+    if (shutdownStarted) return
+    try {
+      await getDuplicateResolutionService().recover()
+    } catch (err) {
+      console.error('[duplicates] startup recovery failed:', err)
+    }
+  })()
+
+  // Stage 2 (~400 ms after ready-to-show): device volume monitor, startup
+  // reconciliation, watchers, background sweep, deferred duplicate analysis,
+  // and lyrics backfill.
+  scheduleStartupTimer(STARTUP_STAGE2_DELAY_MS, () => {
+    void (async () => {
+      await recoveryPromise
+      if (shutdownStarted) return
+
+      getDeviceSyncService().startVolumeMonitor()
+
+      const reconciler = getLibraryReconciler()
+      try {
+        await reconciler.scanAll('startup')
+      } catch (err) {
+        console.error('[library-scan] startup reconciliation failed:', err)
+      }
+      if (shutdownStarted) return
+
+      getFolderWatcher().startAll()
+      reconciler.startBackgroundSweep()
+      // Keep the first duplicate analysis off the critical startup path so
+      // watchers and renderer hydration settle first while preserving the
+      // startup activityOrigin contract.
+      scheduleStartupTimer(STARTUP_DUPLICATES_DELAY_MS, () => {
+        getDuplicateRuntime().scheduleAll({ delayMs: 0, activityOrigin: 'startup' })
+      })
+      const backfill = getLyricsBackfillService()
+      backfill.start()
+      if (getLyricsSettings().get().backgroundFetch) backfill.sweepExistingLibrary()
+    })()
+  })
+
+  // Stage 3 (~1500 ms after ready-to-show): auto-update check, OneDrive delta
+  // polling, and backup mirror sync.
+  scheduleStartupTimer(STARTUP_STAGE3_DELAY_MS, () => {
+    void (async () => {
+      await recoveryPromise
+      if (shutdownStarted) return
+
+      appUpdateStarted = true
+      getAppUpdateService().startAutoCheck()
+
+      const cloud = getOneDriveLibraryService()
+      unsubscribeCloudMirror = cloud.onSyncComplete(result => {
+        scheduleMirrorsForSource(result.folderId, 'cloud_delta', 0)
+      })
+      cloud.startPolling()
+      void getLibraryMirrorService().syncAll('startup').then(results => {
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            console.warn('[library-mirror] startup sync failed:', result.reason)
+          }
+        }
+      })
+    })()
+  })
+}
+
+function scheduleDeferredStartup(win: BrowserWindow): void {
+  if (startupDeferredScheduled || shutdownStarted) return
+  startupDeferredScheduled = true
+
+  let fallbackTimer: NodeJS.Timeout | null = null
+  const trigger = () => {
+    if (startupDeferredTriggered || shutdownStarted) return
+    startupDeferredTriggered = true
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer)
+      startupTimers.delete(fallbackTimer)
+      fallbackTimer = null
+    }
+    startDeferredBackgroundServices()
+  }
+
+  win.once('ready-to-show', trigger)
+  fallbackTimer = scheduleStartupTimer(STARTUP_FALLBACK_SHOW_MS, trigger)
+}
+
+app.whenReady().then(() => {
   // Dev-only dock branding (a packaged macOS app uses the bundle icon instead).
   if (devIcon && process.platform === 'darwin') app.dock?.setIcon(devIcon)
 
@@ -197,46 +330,11 @@ app.whenReady().then(async () => {
   registerFolderCleanupChannel()
   registerUpdatesChannel()
   registerInterfacesChannel(join(__dirname, '../preload/interface-guest.cjs'))
-  getDeviceSyncService().startVolumeMonitor()
 
-  // The UI becomes available as soon as DB and IPC are ready. Potentially slow
-  // reconciliation/backfill work is deliberately kept off the startup path.
-  createMainWindow()
-  await getLibraryMigrationService().recover()
-  // Complete a confirmed physical duplicate deletion before reconciliation can
-  // interpret the now-missing file as an unrelated external removal.
-  await getDuplicateResolutionService().recover()
-  getAppUpdateService().startAutoCheck()
-
-  const cloud = getOneDriveLibraryService()
-  unsubscribeCloudMirror = cloud.onSyncComplete(result => {
-    scheduleMirrorsForSource(result.folderId, 'cloud_delta', 0)
-  })
-  cloud.startPolling()
-  void getLibraryMirrorService().syncAll('startup').then(results => {
-    for (const result of results) {
-      if (result.status === 'rejected') {
-        console.warn('[library-mirror] startup sync failed:', result.reason)
-      }
-    }
-  })
-
-  const reconciler = getLibraryReconciler()
-  void (async () => {
-    try {
-      await reconciler.scanAll('startup')
-    } catch (err) {
-      console.error('[library-scan] startup reconciliation failed:', err)
-    }
-    // The first backfill stays off the critical startup path. The duplicate
-    // runtime imports portable pair decisions before evaluating candidates.
-    getDuplicateRuntime().scheduleAll({ delayMs: 0, activityOrigin: 'startup' })
-    getFolderWatcher().startAll()
-    reconciler.startBackgroundSweep()
-    const backfill = getLyricsBackfillService()
-    backfill.start()
-    if (getLyricsSettings().get().backgroundFetch) backfill.sweepExistingLibrary()
-  })()
+  // The UI becomes available as soon as DB and IPC are ready. Non-critical
+  // background services start in staggered waves after the window paints.
+  const win = createMainWindow()
+  scheduleDeferredStartup(win)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow()
@@ -250,6 +348,10 @@ app.on('window-all-closed', () => {
 async function shutdownApplication(exitCode: number): Promise<void> {
   if (shutdownStarted) return
   shutdownStarted = true
+  cancelStartupTimers()
+  if (appUpdateStarted) {
+    try { getAppUpdateService().stopAutoCheck() } catch { /* service may not have initialized */ }
+  }
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) win.destroy()
   }

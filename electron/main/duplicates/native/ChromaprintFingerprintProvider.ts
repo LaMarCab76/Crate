@@ -35,8 +35,8 @@ export interface ChromaprintPcmFormat {
 export interface ChromaprintPcmSink {
   /** Must be called exactly once, before the first PCM chunk. */
   start(format: ChromaprintPcmFormat): void
-  /** Interleaved signed 16-bit native-endian samples; the decoder owns pacing. */
-  write(samples: Int16Array): void
+  /** Interleaved signed 16-bit native-endian samples; await before reusing the buffer. */
+  write(samples: Int16Array): Promise<void> | void
 }
 
 export interface ChromaprintDecodeResult {
@@ -54,7 +54,9 @@ export interface ChromaprintPcmDecoder {
 
 interface ChromaprintSessionLike {
   feed(samples: Int16Array): void
+  feedAsync?(samples: Int16Array): Promise<void>
   finish(): ChromaprintRawFingerprint
+  finishAsync?(): Promise<ChromaprintRawFingerprint>
   close(): void
 }
 
@@ -116,6 +118,7 @@ export class ChromaprintFingerprintProvider implements FingerprintProvider {
       format: ChromaprintPcmFormat | null
     } = { session: null, format: null }
     let sampleCount = 0
+    let lastWrite: Promise<void> | undefined
     try {
       throwIfAborted(signal)
       const decoded = await this.decoder.decode(resolved.localPath, {
@@ -136,10 +139,16 @@ export class ChromaprintFingerprintProvider implements FingerprintProvider {
           if (!streamState.session || !streamState.format) throw new Error('PCM decoder emitted samples before its format.')
           if (!(samples instanceof Int16Array)) throw new Error('PCM decoder must emit signed 16-bit samples.')
           if (samples.length % streamState.format.channels !== 0) throw new Error('PCM chunk ends in a partial channel frame.')
-          streamState.session.feed(samples)
           sampleCount += samples.length
+          if (streamState.session.feedAsync) {
+            const writePromise = streamState.session.feedAsync(samples)
+            lastWrite = writePromise
+            return writePromise
+          }
+          streamState.session.feed(samples)
         },
       }, signal)
+      if (lastWrite) await lastWrite
       throwIfAborted(signal)
       const session = streamState.session
       const format = streamState.format
@@ -148,7 +157,7 @@ export class ChromaprintFingerprintProvider implements FingerprintProvider {
       await resolved.verifyUnchanged?.()
       throwIfAborted(signal)
 
-      const raw = session.finish()
+      const raw = session.finishAsync ? await session.finishAsync() : session.finish()
       if (
         raw.values.length === 0
         || raw.algorithm !== CHROMAPRINT_DEFAULT_ALGORITHM

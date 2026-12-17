@@ -84,7 +84,19 @@ export interface ListTracksOpts {
   limit?: number
   offset?: number
   orderBy?: 'date_added_desc' | 'date_added_asc' | 'title' | 'artist' | 'play_count_desc'
+  afterDateAdded?: string | null
+  afterId?: number
 }
+
+export type LibraryChangedDeltaEvent =
+  | { reason: 'track:play'; trackId: number; playCount: number; lastPlayedDate: string | null }
+  | { reason: 'track:favorite'; trackId: number; isFavorite: boolean }
+  | { reason: 'album:favorite'; albumId: number; isFavorite: boolean }
+  | { reason: 'artist:favorite'; artistId: number; isFavorite: boolean }
+
+export type LibraryChangedEvent =
+  | LibraryChangedDeltaEvent
+  | { reason: string; folderId?: number; trackId?: number }
 
 export interface SearchResultsPayload {
   tracks: DbTrack[]
@@ -511,7 +523,7 @@ export interface LibraryApi {
   // Event subscriptions — handlers receive the payload and return an off() func.
   onImportProgress(h: (e: ImportProgressEvent) => void): EventOff
   onImportComplete(h: (e: ImportCompleteEvent) => void): EventOff
-  onLibraryChanged(h: () => void): EventOff
+  onLibraryChanged(h: (e?: LibraryChangedEvent) => void): EventOff
 }
 
 export interface QueueApi {
@@ -722,7 +734,7 @@ export interface LevelerState extends LevelerConfig {
 }
 
 export interface FftEvent {
-  bins: number[]               // ~64 log-spaced amplitude bins, 0..1
+  bins: Float32Array | number[] // ~64 log-spaced amplitude bins, 0..1
 }
 
 export interface LevelsEvent {
@@ -731,9 +743,9 @@ export interface LevelsEvent {
 }
 
 export interface WaveformResult {
-  peaks: number[]              // max-abs amplitude per bucket, 0..1
-  drApprox: number             // crest-factor dB (approximate dynamic range)
-  peakDb: number               // true peak dBFS
+  peaks: Float32Array | number[] // max-abs amplitude per bucket, 0..1
+  drApprox: number               // crest-factor dB (approximate dynamic range)
+  peakDb: number                 // true peak dBFS
   buckets: number
 }
 
@@ -750,7 +762,8 @@ export interface PlaybackTableBarsResult {
   frames: number
   durationSec: number
   complete: true
-  values: number[]             // flattened frames × bands, display-scale values 0..1
+  values: Uint8Array | Float32Array | number[] // flattened frames × bands; Uint8Array is 0..255, float arrays are 0..1
+  quantized?: boolean
 }
 
 export interface PlaybackCacheStats {

@@ -101,15 +101,20 @@ function compareNumber(a: number, b: number, direction: SortDirection): number {
   return compareDirection(a - b, direction)
 }
 
-function compareDate(a: string, b: string, direction: SortDirection): number {
-  const at = Date.parse(a ?? '')
-  const bt = Date.parse(b ?? '')
-  const aSafe = Number.isNaN(at) ? Number.MIN_SAFE_INTEGER : at
-  const bSafe = Number.isNaN(bt) ? Number.MIN_SAFE_INTEGER : bt
-  return compareDirection(aSafe - bSafe, direction)
+type SortableItem = { id: string; dbId?: number }
+type SortableDatedItem = SortableItem & { added: string; addedTs?: number }
+
+function parseAddedFallback(value: string | null | undefined): number {
+  if (!value) return 0
+  const ts = Date.parse(value)
+  return Number.isNaN(ts) ? 0 : ts
 }
 
-function stableTieBreak(a: { id: string }, b: { id: string }): number {
+function stableTieBreak(a: SortableItem, b: SortableItem): number {
+  if (a.dbId != null && b.dbId != null && a.dbId !== b.dbId) {
+    return a.dbId - b.dbId
+  }
+  if (a.id === b.id) return 0
   return TEXT_COLLATOR.compare(a.id, b.id)
 }
 
@@ -117,15 +122,46 @@ export function trackMatchesQuery(track: Track, query: string): boolean {
   const q = normalizeQuery(query)
   if (!q) return true
 
-  return [track.t, track.artist, track.albumTitle, track.genre]
-    .some(v => normalizeQuery(v || '').includes(q))
+  return (
+    (track.t ? track.t.toLowerCase().includes(q) : false) ||
+    (track.artist ? track.artist.toLowerCase().includes(q) : false) ||
+    (track.albumTitle ? track.albumTitle.toLowerCase().includes(q) : false) ||
+    (track.genre ? track.genre.toLowerCase().includes(q) : false)
+  )
 }
 
 function albumMatchesQuery(album: Album, query: string): boolean {
   const q = normalizeQuery(query)
   if (!q) return true
-  return [album.title, album.artist, album.genre]
-    .some(v => normalizeQuery(v || '').includes(q))
+  return (
+    (album.title ? album.title.toLowerCase().includes(q) : false) ||
+    (album.artist ? album.artist.toLowerCase().includes(q) : false) ||
+    (album.genre ? album.genre.toLowerCase().includes(q) : false)
+  )
+}
+
+function sortByDateAdded<T extends SortableDatedItem>(items: readonly T[], direction: SortDirection): T[] {
+  let hasMissingTs = false
+  for (let i = 0; i < items.length; i++) {
+    if (typeof items[i].addedTs !== 'number') {
+      hasMissingTs = true
+      break
+    }
+  }
+  if (!hasMissingTs) {
+    return [...items].sort((a, b) => {
+      const result = compareNumber(a.addedTs!, b.addedTs!, direction)
+      return result === 0 ? stableTieBreak(a, b) : result
+    })
+  }
+  const tsByItem = new Map<T, number>()
+  for (const item of items) {
+    tsByItem.set(item, typeof item.addedTs === 'number' ? item.addedTs : parseAddedFallback(item.added))
+  }
+  return [...items].sort((a, b) => {
+    const result = compareNumber(tsByItem.get(a)!, tsByItem.get(b)!, direction)
+    return result === 0 ? stableTieBreak(a, b) : result
+  })
 }
 
 export function sortTracks(
@@ -133,13 +169,14 @@ export function sortTracks(
   sortBy: LibraryTrackSortBy | PlaylistTrackSortBy | AlbumTrackSortBy,
   direction: SortDirection,
 ): Track[] {
+  if (sortBy === 'dateAdded') {
+    return sortByDateAdded(tracks as readonly (Track & SortableDatedItem)[], direction)
+  }
+
   return [...tracks].sort((a, b) => {
     let result: number
 
     switch (sortBy) {
-      case 'dateAdded':
-        result = compareDate(a.added, b.added, direction)
-        break
       case 'title':
         result = compareText(a.t, b.t, direction)
         break
@@ -175,12 +212,14 @@ export function sortTracks(
 }
 
 export function sortAlbums(albums: readonly Album[], sortBy: AlbumsSortBy | GenreAlbumSortBy, direction: SortDirection): Album[] {
+  if (sortBy === 'dateAdded') {
+    return sortByDateAdded(albums as readonly (Album & SortableDatedItem)[], direction)
+  }
+
   return [...albums].sort((a, b) => {
     let result = 0
 
-    if (sortBy === 'dateAdded') {
-      result = compareDate(a.added, b.added, direction)
-    } else if (sortBy === 'title') {
+    if (sortBy === 'title') {
       result = compareText(a.title, b.title, direction)
     } else if (sortBy === 'artist') {
       result = compareText(a.artist, b.artist, direction)
@@ -188,7 +227,7 @@ export function sortAlbums(albums: readonly Album[], sortBy: AlbumsSortBy | Genr
       result = compareNumber(a.year, b.year, direction)
     }
 
-    return result === 0 ? compareDirection(TEXT_COLLATOR.compare(a.id, b.id), 'asc') : result
+    return result === 0 ? stableTieBreak(a as SortableItem, b as SortableItem) : result
   })
 }
 
@@ -204,7 +243,7 @@ export function sortArtistAlbums(albums: readonly Album[], sortBy: ArtistAlbumSo
       result = compareNumber(a.tracks.length, b.tracks.length, direction)
     }
 
-    return result === 0 ? compareDirection(TEXT_COLLATOR.compare(a.id, b.id), 'asc') : result
+    return result === 0 ? stableTieBreak(a as SortableItem, b as SortableItem) : result
   })
 }
 
@@ -224,7 +263,7 @@ export function sortArtists(artists: readonly Artist[], sortBy: ArtistsSortBy, d
       result = compareNumber(af, bf, direction)
     }
 
-    return result === 0 ? compareText(a.id, b.id, 'asc') : result
+    return result === 0 ? stableTieBreak(a, b) : result
   })
 }
 

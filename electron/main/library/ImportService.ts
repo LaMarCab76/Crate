@@ -1,6 +1,8 @@
 import { basename, extname } from 'node:path'
+import { getDatabase } from '../db/database'
 import type { Repos } from '../db/repositories'
 import { getRepos } from '../db/repositories'
+import { normalizeName } from '../db/repositories/normalize'
 import {
   readTrackMetadata,
   serializeTrackExtendedMetadata,
@@ -10,6 +12,7 @@ import { parseArtistName } from './ArtistNameParser'
 import { broadcast } from '../ipc/events'
 import { createThrottledBroadcaster } from '../ipc/throttle'
 import { getLibraryBackup } from '../services/LibraryBackup'
+import { getLibraryWorkerClient } from '../workers/LibraryWorkerClient'
 import { lufsFromReplayGain } from '@shared/constants/leveler'
 import type { DbFolder, DbTrackInsert } from '@shared/types/db'
 import { collectLibraryFiles } from './libraryFileCollector'
@@ -21,15 +24,12 @@ import {
 } from './libraryRootGuards'
 import { assertLibraryLocationMigrationUnlocked } from '../library-migration/locationLocks'
 
-export const AUDIO_EXTENSIONS = new Set([
-  '.flac', '.m4a', '.mp3', '.wav', '.aiff', '.aif',
-  '.ogg', '.opus', '.ape', '.wv', '.tta',
-  '.dsf', '.dff', '.webm', '.mpc', '.spx',
-])
+const FALLBACK_METADATA_CONCURRENCY = 8
+const WRITE_BATCH_SIZE = 150
 
-export function isAudioPath(path: string): boolean {
-  return AUDIO_EXTENSIONS.has(extname(path).toLowerCase())
-}
+import { AUDIO_EXTENSIONS, isAudioPath } from './audioExtensions'
+
+export { AUDIO_EXTENSIONS, isAudioPath }
 
 export async function collectAudioFiles(root: string): Promise<string[]> {
   return collectLibraryFiles(root, name => isAudioPath(name))
@@ -111,22 +111,32 @@ export function buildTrackInsert(
   }
 }
 
-async function processMetadataInChunks<T>(
-  items: string[],
-  chunkSize: number,
-  fn: (item: string) => Promise<T | null>,
-  onProgress?: (done: number) => void,
-): Promise<T[]> {
-  const results: T[] = []
-  for (let i = 0; i < items.length; i += chunkSize) {
-    const chunk = items.slice(i, i + chunkSize)
-    const settled = await Promise.allSettled(chunk.map(fn))
-    for (const s of settled) {
-      if (s.status === 'fulfilled' && s.value != null) results.push(s.value)
+function hasAlbumReleaseEnrichment(md: TrackMetadata): boolean {
+  return (
+    md.isCompilation ||
+    md.releaseTypes.length > 0 ||
+    md.musicbrainzAlbumId != null ||
+    md.musicbrainzReleaseGroupId != null ||
+    md.releaseDate != null
+  )
+}
+
+async function runSlidingPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  const total = items.length
+  if (total === 0) return
+  const slots = Math.min(Math.max(1, Math.floor(concurrency)), total)
+  let nextIndex = 0
+  const worker = async (): Promise<void> => {
+    while (nextIndex < total) {
+      const idx = nextIndex++
+      await fn(items[idx])
     }
-    if (onProgress) onProgress(Math.min(i + chunkSize, items.length))
   }
-  return results
+  await Promise.all(Array.from({ length: slots }, () => worker()))
 }
 
 export interface AddFolderResult {
@@ -184,63 +194,154 @@ export class ImportService {
       const files = await collectAudioFiles(folderPath)
       const total = files.length
 
-      // Filter out paths already present in DB so we can rescan a folder
-      // without duplicating rows.
-      const fresh: string[] = []
-      for (const f of files) {
-        if (!this.repos.tracks.getByPath(f)) fresh.push(f)
-      }
+      // Discovery yielded; verify folder authority before querying or writing.
+      requireCurrentLocalLibraryFolder(folder, this.repos.folders.getById(folderId))
 
+      // Single query for existing folder paths replaces per-file N+1 getByPath().
+      const existingPaths = new Set(this.repos.tracks.getByFolder(folderId).map(t => t.path))
+      const fresh = files.filter(f => !existingPaths.has(f))
+
+      let scanned = total - fresh.length
       let imported = 0
-      const batchInserts: DbTrackInsert[] = []
+      let pendingWrites: Array<{ path: string; md: TrackMetadata }> = []
+      const db = getDatabase()
 
-      const flush = () => {
-        if (batchInserts.length === 0) return
-        const batch = batchInserts.splice(0)
-        this.repos.tracks.insertBatch(batch)
+      const flushWrites = (): void => {
+        if (pendingWrites.length === 0) return
+        const batch = pendingWrites
+        pendingWrites = []
+
+        requireCurrentLocalLibraryFolder(folder, this.repos.folders.getById(folderId))
+        const artistIds = new Map<string, number>()
+        const albumIds = new Map<string, number>()
+        const enrichedAlbums = new Set<string>()
+        const genreIds = new Map<string, number>()
+
+        const tx = db.transaction((items: Array<{ path: string; md: TrackMetadata }>) => {
+          for (const { path: file, md } of items) {
+            if (existingPaths.has(file)) continue
+            try {
+              const parsedArtist = parseArtistName(md.artist)
+              const artistName = parsedArtist.primary || md.artist
+              const artistKey = normalizeName(artistName)
+              let artistId = artistIds.get(artistKey)
+              if (artistId === undefined) {
+                artistId = this.repos.artists.getOrCreate(artistName).id
+                artistIds.set(artistKey, artistId)
+              }
+
+              const albumArtist = md.albumArtist ?? null
+              const albumYear = md.year || null
+              const albumKey = JSON.stringify([normalizeName(md.album), albumArtist, albumYear])
+              let albumId = albumIds.get(albumKey)
+              if (albumId === undefined) {
+                albumId = this.repos.albums.getOrCreate(md.album, albumArtist, albumYear).id
+                albumIds.set(albumKey, albumId)
+              }
+
+              if (hasAlbumReleaseEnrichment(md)) {
+                const enrichKey = JSON.stringify([
+                  albumId,
+                  md.releaseTypes,
+                  md.isCompilation,
+                  md.musicbrainzAlbumId,
+                  md.musicbrainzReleaseGroupId,
+                  md.releaseDate,
+                ])
+                if (!enrichedAlbums.has(enrichKey)) {
+                  this.repos.albums.enrichReleaseMetadata(albumId, md)
+                  enrichedAlbums.add(enrichKey)
+                }
+              }
+
+              let genreId: number | null = null
+              if (md.genre) {
+                const genreKey = normalizeName(md.genre)
+                const cachedGenre = genreIds.get(genreKey)
+                if (cachedGenre !== undefined) {
+                  genreId = cachedGenre
+                } else {
+                  genreId = this.repos.genres.getOrCreate(md.genre).id
+                  genreIds.set(genreKey, genreId)
+                }
+              }
+
+              const row = buildTrackInsert(md, file, folderId, albumId, artistId, genreId)
+              const insertedId = this.repos.tracks.insert(row)
+              existingPaths.add(file)
+              if (insertedId !== 0) imported += 1
+            } catch (err) {
+              console.warn(`[import] skip ${file}:`, (err as Error).message)
+            }
+          }
+        })
+
+        tx(batch)
+        this.throttle.emit('library:import:progress', false, {
+          folderId, scanned, imported, total, phase: 'writing',
+        })
       }
 
-      const rows = await processMetadataInChunks(
-        fresh,
-        8,
-        async file => {
+      if (fresh.length > 0) {
+        let authorityError: Error | null = null
+        try {
+          await getLibraryWorkerClient().parseMetadata(
+            fresh,
+            (file, md, error) => {
+              if (authorityError) return
+              if (error || !md) {
+                console.warn(`[import] skip ${file}:`, error ?? 'metadata read failed')
+              } else {
+                pendingWrites.push({ path: file, md })
+                if (pendingWrites.length >= WRITE_BATCH_SIZE) {
+                  try {
+                    flushWrites()
+                  } catch (err) {
+                    pendingWrites = []
+                    authorityError = err instanceof Error ? err : new Error(String(err))
+                    return
+                  }
+                }
+              }
+              scanned += 1
+              this.throttle.emit('library:import:progress', false, {
+                folderId, scanned, imported, total, phase: 'scanning',
+              })
+            },
+          )
+          if (authorityError) throw authorityError
+          flushWrites()
+        } catch (err) {
+          if (authorityError) throw authorityError
+          // Flush any valid items streamed before a worker failure, then finish
+          // remaining files via bounded-concurrent in-main extraction.
+          flushWrites()
+          console.warn(
+            `[import] worker parse failed for folder ${folderId}, using in-main path: ${err instanceof Error ? err.message : String(err)}`,
+          )
+          const remaining = fresh.filter(f => !existingPaths.has(f))
+          scanned = total - remaining.length
           try {
-            const md = await readTrackMetadata(file)
-            const parsedArtist = parseArtistName(md.artist)
-            const artist = this.repos.artists.getOrCreate(parsedArtist.primary || md.artist)
-            const album = this.repos.albums.getOrCreate(
-              md.album,
-              md.albumArtist ?? null,
-              md.year || null,
-            )
-            this.repos.albums.enrichReleaseMetadata(album.id, md)
-            const genre = md.genre ? this.repos.genres.getOrCreate(md.genre) : null
-            return buildTrackInsert(md, file, folderId, album.id, artist.id, genre?.id ?? null)
-          } catch (err) {
-            console.warn(`[import] skip ${file}:`, (err as Error).message)
-            return null
+            await runSlidingPool(remaining, FALLBACK_METADATA_CONCURRENCY, async file => {
+              try {
+                const md = await readTrackMetadata(file)
+                pendingWrites.push({ path: file, md })
+                if (pendingWrites.length >= WRITE_BATCH_SIZE) flushWrites()
+              } catch (readErr) {
+                console.warn(`[import] skip ${file}:`, (readErr as Error).message)
+              }
+              scanned += 1
+              this.throttle.emit('library:import:progress', false, {
+                folderId, scanned, imported, total, phase: 'scanning',
+              })
+            })
+          } finally {
+            flushWrites()
           }
-        },
-        scanned => {
-          this.throttle.emit('library:import:progress', false, {
-            folderId, scanned, imported, total, phase: 'scanning',
-          })
-        },
-      )
-
-      for (const row of rows) {
-        batchInserts.push(row)
-        imported = imported + 1
-        if (batchInserts.length >= 100) {
-          flush()
-          this.throttle.emit('library:import:progress', false, {
-            folderId, scanned: fresh.length, imported, total, phase: 'writing',
-          })
         }
       }
-      flush()
 
-      this.repos.folders.updateTrackCount(folderId, imported + (files.length - fresh.length))
+      this.repos.folders.updateTrackCount(folderId, this.repos.tracks.countByFolder(folderId))
 
       // After the scan is done, fold in any per-track state that lives in the
       // folder's portable `.crate/library.yaml`, then refresh the file
@@ -281,20 +382,26 @@ export class ImportService {
     // Metadata extraction yields. Re-read folder role/root before constructing
     // catalog rows for a file whose library may now be a backup.
     this.requireImportFileAuthority(expectedFolder, filePath)
-    const parsedArtist = parseArtistName(md.artist)
-    const artist = this.repos.artists.getOrCreate(parsedArtist.primary || md.artist)
-    const album = this.repos.albums.getOrCreate(md.album, md.albumArtist ?? null, md.year || null)
-    this.repos.albums.enrichReleaseMetadata(album.id, md)
-    const genre = md.genre ? this.repos.genres.getOrCreate(md.genre) : null
-    const row = buildTrackInsert(md, filePath, folderId, album.id, artist.id, genre?.id ?? null)
 
-    // Re-check inside the insert path: between getByPath above and here a
-    // concurrent scan could have inserted the same row.
-    const existing = this.repos.tracks.getByPath(filePath)
-    if (existing) return null
-    this.requireImportFileAuthority(expectedFolder, filePath)
-    const trackId = this.repos.tracks.insert(row)
-    if (trackId === 0) return null
+    const insertTx = getDatabase().transaction((): number | null => {
+      // Re-check inside the insert transaction: between getByPath above and
+      // here a concurrent scan could have inserted the same row.
+      if (this.repos.tracks.getByPath(filePath)) return null
+      this.requireImportFileAuthority(expectedFolder, filePath)
+      const parsedArtist = parseArtistName(md.artist)
+      const artist = this.repos.artists.getOrCreate(parsedArtist.primary || md.artist)
+      const album = this.repos.albums.getOrCreate(md.album, md.albumArtist ?? null, md.year || null)
+      if (hasAlbumReleaseEnrichment(md)) {
+        this.repos.albums.enrichReleaseMetadata(album.id, md)
+      }
+      const genre = md.genre ? this.repos.genres.getOrCreate(md.genre) : null
+      const row = buildTrackInsert(md, filePath, folderId, album.id, artist.id, genre?.id ?? null)
+      const trackId = this.repos.tracks.insert(row)
+      return trackId === 0 ? null : trackId
+    })
+
+    const trackId = insertTx()
+    if (trackId === null) return null
 
     this.repos.folders.updateTrackCount(folderId, this.repos.tracks.countByFolder(folderId))
     getLibraryBackup().scheduleWriteForFolder(folderId)

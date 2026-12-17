@@ -1,38 +1,20 @@
-import { type CSSProperties, type MouseEvent, useState } from 'react'
+import { type MouseEvent, useState } from 'react'
 import { Icon } from './Icon'
+import { useThrottledVolumeControl } from './PlaybackProgress'
 import { formatPlaybackTimePair } from '@renderer/utils/format'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
 import { useQueueStore } from '@renderer/stores/queueStore'
 
-// Bottom overlay for the fullscreen stage: full-width seek bar, centered
-// transport, and volume pinned to the lower-right corner. Drag-to-seek and
-// drag-volume reuse the mini-player handlers.
-export function PlayerStage() {
-  const status = usePlaybackStore(s => s.status)
+function PlayerStageProgress() {
   const positionSec = usePlaybackStore(s => s.positionSec)
   const durationSec = usePlaybackStore(s => s.durationSec)
-  const volume = usePlaybackStore(s => s.volume)
-  const togglePlay = useQueueStore(s => s.togglePlay)
-  const next = useQueueStore(s => s.next)
-  const previous = useQueueStore(s => s.previous)
   const seek = useQueueStore(s => s.seek)
-  const setVolume = useQueueStore(s => s.setVolume)
-  const isTrackTransitioning = useQueueStore(s => s.isTrackTransitioning)
-  const shuffle = useQueueStore(s => s.shuffle)
-  const repeat = useQueueStore(s => s.repeat)
-  const toggleShuffle = useQueueStore(s => s.toggleShuffle)
-  const setRepeat = useQueueStore(s => s.setRepeat)
-
   const [dragProgress, setDragProgress] = useState<number | null>(null)
 
-  const playing = status === 'playing'
   const progress = durationSec > 0 ? positionSec / durationSec : 0
   const displayProgress = dragProgress ?? progress
   const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
   const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
-  const cycleRepeat = () => {
-    setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')
-  }
 
   const onProgressMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     if (durationSec <= 0) return
@@ -50,17 +32,76 @@ export function PlayerStage() {
     document.addEventListener('mouseup', onUp)
   }
 
-  const onVolumeMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const clamp = (clientX: number) => Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-    void setVolume(clamp(e.clientX))
-    const onMove = (ev: globalThis.MouseEvent) => void setVolume(clamp(ev.clientX))
-    const onUp = () => {
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
+  return (
+    <div className="np-progress">
+      <span className="time">{displayTimes.elapsedText}</span>
+      <div
+        className="np-bar-track"
+        onMouseDown={onProgressMouseDown}
+        onKeyDown={event => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+          event.preventDefault()
+          void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
+        }}
+        role="slider"
+        tabIndex={0}
+        aria-label="Posición de reproducción"
+        aria-valuemin={0}
+        aria-valuemax={Math.max(0, durationSec)}
+        aria-valuenow={Math.max(0, displayPositionSec)}
+        aria-valuetext={displayTimes.elapsedText}
+      >
+        <div className="np-bar-fill" style={{ width: `${displayProgress * 100}%` }} />
+      </div>
+      <span className="time">-{displayTimes.remainingText}</span>
+    </div>
+  )
+}
+
+function PlayerStageVolume() {
+  const { displayVolume, pctStyle, onMouseDown, onKeyDown } = useThrottledVolumeControl()
+
+  return (
+    <div className="np-stage-volume pp-volume">
+      <span className="ic"><Icon name={displayVolume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
+      <div className="slider-wrap" style={pctStyle}>
+        <div
+          className="track"
+          onMouseDown={onMouseDown}
+          onKeyDown={onKeyDown}
+          role="slider"
+          tabIndex={0}
+          aria-label="Volumen"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(displayVolume * 100)}
+          aria-valuetext={`${Math.round(displayVolume * 100)}%`}
+        >
+          <div className="fill" style={{ width: `${displayVolume * 100}%` }} />
+        </div>
+        <div className="dot" aria-hidden="true" />
+      </div>
+    </div>
+  )
+}
+
+// Bottom overlay for the fullscreen stage: full-width seek bar, centered
+// transport, and volume pinned to the lower-right corner. Drag-to-seek and
+// drag-volume reuse the mini-player handlers.
+export function PlayerStage() {
+  const status = usePlaybackStore(s => s.status)
+  const togglePlay = useQueueStore(s => s.togglePlay)
+  const next = useQueueStore(s => s.next)
+  const previous = useQueueStore(s => s.previous)
+  const isTrackTransitioning = useQueueStore(s => s.isTrackTransitioning)
+  const shuffle = useQueueStore(s => s.shuffle)
+  const repeat = useQueueStore(s => s.repeat)
+  const toggleShuffle = useQueueStore(s => s.toggleShuffle)
+  const setRepeat = useQueueStore(s => s.setRepeat)
+
+  const playing = status === 'playing'
+  const cycleRepeat = () => {
+    setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')
   }
 
   return (
@@ -91,54 +132,8 @@ export function PlayerStage() {
         </div>
       </div>
 
-      <div className="np-progress">
-        <span className="time">{displayTimes.elapsedText}</span>
-        <div
-          className="np-bar-track"
-          onMouseDown={onProgressMouseDown}
-          onKeyDown={event => {
-            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-            event.preventDefault()
-            void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
-          }}
-          role="slider"
-          tabIndex={0}
-          aria-label="Posición de reproducción"
-          aria-valuemin={0}
-          aria-valuemax={Math.max(0, durationSec)}
-          aria-valuenow={Math.max(0, displayPositionSec)}
-          aria-valuetext={displayTimes.elapsedText}
-        >
-          <div className="np-bar-fill" style={{ width: `${displayProgress * 100}%` }} />
-        </div>
-        <span className="time">-{displayTimes.remainingText}</span>
-      </div>
-
-      <div className="np-stage-volume pp-volume">
-        <span className="ic"><Icon name={volume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
-        <div className="slider-wrap" style={{ '--pct': `${volume * 100}%` } as CSSProperties}>
-          <div
-            className="track"
-            onMouseDown={onVolumeMouseDown}
-            onKeyDown={event => {
-              if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(event.key)) return
-              event.preventDefault()
-              const direction = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 0.05 : -0.05
-              void setVolume(Math.max(0, Math.min(1, volume + direction)))
-            }}
-            role="slider"
-            tabIndex={0}
-            aria-label="Volumen"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(volume * 100)}
-            aria-valuetext={`${Math.round(volume * 100)}%`}
-          >
-            <div className="fill" style={{ width: `${volume * 100}%` }} />
-          </div>
-          <div className="dot" aria-hidden="true" />
-        </div>
-      </div>
+      <PlayerStageProgress />
+      <PlayerStageVolume />
     </div>
   )
 }

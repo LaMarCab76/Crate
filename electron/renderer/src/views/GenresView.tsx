@@ -1,13 +1,13 @@
-import { useMemo } from 'react'
+import { memo, type MouseEvent, useCallback, useDeferredValue, useMemo, useRef } from 'react'
 import type { GenreAlbumSortBy, GenresSortBy } from '@renderer/utils/listSort'
 import type { Album } from '@shared/types/library'
 import { Artwork } from '@renderer/components/Artwork'
 import { useAlbumActions } from '@renderer/components/MediaActions'
 import { ListPrefsMenu, SortDirectionButton } from '@renderer/components/ListPrefsMenu'
 import { useVisibleAlbums } from '@renderer/stores/libraryStore'
-import { sortAlbums, sortGenreGroupsByNameOrCount } from '@renderer/utils/listSort'
-import { createListPrefsDefaults } from '@renderer/utils/listSort'
-import { useListPrefs } from '@renderer/stores/settingsStore'
+import { sortAlbums, sortGenreGroupsByNameOrCount, createListPrefsDefaults } from '@renderer/utils/listSort'
+import { useListPrefs, useTweakStore } from '@renderer/stores/settingsStore'
+import { useContainerWidth, useVirtualVariableRows } from '@renderer/utils/useVirtualGrid'
 
 const GENRE_SORT_OPTIONS: Array<{ value: GenresSortBy, label: string }> = [
   { value: 'name', label: 'Nombre de género' },
@@ -29,15 +29,52 @@ function byAlbumLabel(sortBy: GenreAlbumSortBy): string {
   return ALBUM_SORT_OPTIONS.find(option => option.value === sortBy)?.label ?? sortBy
 }
 
+type GenreVirtualRow =
+  | { kind: 'header'; key: string; genre: string; count: number; isFirst: boolean }
+  | { kind: 'cards'; key: string; albums: Album[]; isLastInGroup: boolean }
+
+const CARD_META_HEIGHT = 48
+const SECTION_GAP = 24
+
+interface GenreAlbumCardProps {
+  album: Album
+  onSelect: (al: Album) => void
+  onContextMenu: (e: MouseEvent<HTMLElement>, al: Album) => void
+}
+
+const GenreAlbumCard = memo(function GenreAlbumCard({ album: al, onSelect, onContextMenu }: GenreAlbumCardProps) {
+  return (
+    <div
+      className="card"
+      onClick={() => onSelect(al)}
+      onKeyDown={event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        onSelect(al)
+      }}
+      onContextMenu={e => onContextMenu(e, al)}
+      role="button"
+      tabIndex={0}
+    >
+      <div className="art"><Artwork album={al} size={220} /></div>
+      <div className="ti">{al.title}</div>
+      <div className="su">{al.artist}</div>
+    </div>
+  )
+})
+
 export function GenresView({ onSelectAlbum }: { onSelectAlbum?: (al: Album) => void }) {
   const albums = useVisibleAlbums()
   const [prefs, setPrefs] = useListPrefs('genres')
+  const deferredQuery = useDeferredValue(prefs.query)
+  const layout = useTweakStore(s => s.tweak.layout)
   const albumActions = useAlbumActions()
   const defaults = useMemo(() => createListPrefsDefaults(), [])
+  const { setRef: setWidthRef, width: contentWidth } = useContainerWidth(960)
 
   const groups = useMemo(() => {
     const byGenre: Record<string, Album[]> = {}
-    const query = prefs.query.trim().toLowerCase()
+    const query = deferredQuery.trim().toLowerCase()
 
     albums.forEach(a => {
       const genre = a.genre || 'Unknown'
@@ -53,7 +90,56 @@ export function GenresView({ onSelectAlbum }: { onSelectAlbum?: (al: Album) => v
     ] as [string, Album[]])
 
     return sortGenreGroupsByNameOrCount(grouped, prefs.sortBy, prefs.sortDir)
-  }, [albums, prefs.query, prefs.sortBy, prefs.sortDir, prefs.albumSortBy, prefs.albumSortDir])
+  }, [albums, deferredQuery, prefs.sortBy, prefs.sortDir, prefs.albumSortBy, prefs.albumSortDir])
+
+  const isEditorial = layout === 'editorial'
+  const minCol = isEditorial ? 200 : 168
+  const colGap = isEditorial ? 24 : 22
+  const rowGap = isEditorial ? 32 : 26
+  const headerHeight = isEditorial ? 44 : 38
+  const cols = Math.max(1, Math.floor((contentWidth + colGap) / (minCol + colGap)))
+  const cardWidth = Math.max(minCol, (contentWidth - (cols - 1) * colGap) / cols)
+  const cardHeight = Math.round(cardWidth + CARD_META_HEIGHT)
+
+  const { rows, rowHeights, totalAlbums } = useMemo(() => {
+    const nextRows: GenreVirtualRow[] = []
+    const nextHeights: number[] = []
+    let count = 0
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const [genre, list] = groups[gIdx]
+      count += list.length
+      const isFirst = gIdx === 0
+      nextRows.push({ kind: 'header', key: `h:${genre}`, genre, count: list.length, isFirst })
+      nextHeights.push(headerHeight + (isFirst ? 0 : SECTION_GAP))
+      for (let i = 0; i < list.length; i += cols) {
+        const isLastInGroup = i + cols >= list.length
+        nextRows.push({
+          kind: 'cards',
+          key: `r:${genre}:${i}`,
+          albums: list.slice(i, i + cols),
+          isLastInGroup,
+        })
+        nextHeights.push(cardHeight + (isLastInGroup ? 0 : rowGap))
+      }
+    }
+    return { rows: nextRows, rowHeights: nextHeights, totalAlbums: count }
+  }, [groups, cols, headerHeight, cardHeight, rowGap])
+
+  const shouldVirtualize = totalAlbums > 24 || groups.length > 8
+  const { setBody, window: vwin } = useVirtualVariableRows(rowHeights, 600, shouldVirtualize)
+
+  const onSelectAlbumRef = useRef(onSelectAlbum)
+  onSelectAlbumRef.current = onSelectAlbum
+  const openAlbumMenuRef = useRef(albumActions.openAlbumMenu)
+  openAlbumMenuRef.current = albumActions.openAlbumMenu
+
+  const handleSelectAlbum = useCallback((al: Album) => {
+    onSelectAlbumRef.current?.(al)
+  }, [])
+
+  const handleContextMenu = useCallback((e: MouseEvent<HTMLElement>, al: Album) => {
+    openAlbumMenuRef.current(e, al)
+  }, [])
 
   if (albums.length === 0) {
     return (
@@ -70,6 +156,8 @@ export function GenresView({ onSelectAlbum }: { onSelectAlbum?: (al: Album) => v
       </div>
     )
   }
+
+  const visibleRows = rows.slice(vwin.start, vwin.end)
 
   return (
     <>
@@ -124,36 +212,41 @@ export function GenresView({ onSelectAlbum }: { onSelectAlbum?: (al: Album) => v
         </div>
       </div>
 
-      <div style={{ padding: '0 20px 28px' }}>
-        {groups.map(([g, list]) => (
-          <div key={g} style={{ marginBottom: 24 }}>
-            <div className="sec-head" style={{ padding: '8px 0 8px' }}>
-              <h2>{g}</h2>
-              <div className="muted tiny">{list.length} album{list.length > 1 ? 'es' : ''}</div>
+      <div ref={setWidthRef} style={{ padding: '0 20px 28px' }}>
+        <div
+          ref={setBody}
+          style={vwin.padTop > 0 || vwin.padBottom > 0 ? { paddingTop: vwin.padTop, paddingBottom: vwin.padBottom } : undefined}
+        >
+          {visibleRows.map(row => row.kind === 'header' ? (
+            <div
+              key={row.key}
+              className="sec-head"
+              style={{ padding: '8px 0 8px', marginTop: row.isFirst ? 0 : SECTION_GAP }}
+            >
+              <h2>{row.genre}</h2>
+              <div className="muted tiny">{row.count} album{row.count > 1 ? 'es' : ''}</div>
             </div>
-            <div className="grid" style={{ padding: 0 }}>
-              {list.map(al => (
-                <div
+          ) : (
+            <div
+              key={row.key}
+              className="grid"
+              style={{
+                padding: 0,
+                marginBottom: row.isLastInGroup ? 0 : rowGap,
+                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+              }}
+            >
+              {row.albums.map(al => (
+                <GenreAlbumCard
                   key={al.id}
-                  className="card"
-                  onClick={() => onSelectAlbum?.(al)}
-                  onKeyDown={event => {
-                    if (event.key !== 'Enter' && event.key !== ' ') return
-                    event.preventDefault()
-                    onSelectAlbum?.(al)
-                  }}
-                  onContextMenu={e => albumActions.openAlbumMenu(e, al)}
-                  role="button"
-                  tabIndex={0}
-                >
-                  <div className="art"><Artwork album={al} /></div>
-                  <div className="ti">{al.title}</div>
-                  <div className="su">{al.artist}</div>
-                </div>
+                  album={al}
+                  onSelect={handleSelectAlbum}
+                  onContextMenu={handleContextMenu}
+                />
               ))}
             </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </div>
       {albumActions.elements}
     </>

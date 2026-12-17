@@ -108,7 +108,16 @@ interface Bindings {
   playerGetFft: KoffiFunction
   playerGetLevels: KoffiFunction
   pollEvent: KoffiFunction
+  eventSize: number
+  eventBatchBuffer: Buffer
 }
+
+const EVENT_BATCH_SIZE = 16
+const MAX_POLL_EVENTS = 256
+const EMPTY_EVENTS = Object.freeze([]) as unknown as NativeEvent[]
+// Strong references to Buffers passed into async openMemory calls so GC cannot
+// collect their backing store while FFmpeg reads them on a koffi worker thread.
+const pendingMemoryOpens = new Set<{ buffer: Buffer }>()
 
 let bindings: Bindings | null = null
 let loadError: Error | null = null
@@ -259,7 +268,9 @@ export function loadCrateAudio(): Bindings {
       playerSetEq: lib.func('int ca_player_set_eq(ca_player *player, int32_t enabled, int32_t count, const float *freqs, const float *gains, float bandwidth)'),
       playerGetFft: lib.func('int ca_player_get_fft(ca_player *player, _Out_ float *out)'),
       playerGetLevels: lib.func('int ca_player_get_levels(ca_player *player, float window_seconds, _Out_ float *out)'),
-      pollEvent: lib.func('int ca_poll_events(_Out_ ca_event *out, int32_t max)'),
+      pollEvent: lib.func('ca_poll_events', 'int', [koffi.out(koffi.pointer('uint8_t')), 'int32_t']),
+      eventSize: koffi.sizeof('ca_event'),
+      eventBatchBuffer: Buffer.from(new ArrayBuffer(koffi.sizeof('ca_event') * EVENT_BATCH_SIZE)),
     }
     const info = readBuildInfo(loaded)
     if (info.apiVersion !== CRATE_AUDIO_API_VERSION) {
@@ -378,6 +389,26 @@ export class Decoder {
     return new Decoder(handle, options?.sampleFormat ?? CA_SAMPLE_F32, buffer)
   }
 
+  static async openMemoryAsync(buffer: Buffer, nameHint: string | null, options?: DecodeOptions): Promise<Decoder> {
+    const b = loadCrateAudio()
+    const pin = { buffer }
+    pendingMemoryOpens.add(pin)
+    try {
+      const handle = await callAsync<NativeHandle | null>(
+        b.decoderOpenMemory,
+        buffer,
+        buffer.byteLength,
+        nameHint,
+        toNativeOptions(options),
+      )
+      // ca_last_error is per thread, so the async path can only report the failure.
+      if (!handle) throw new CrateAudioError(`Cannot decode ${nameHint ?? 'buffer'}`, -3)
+      return new Decoder(handle, options?.sampleFormat ?? CA_SAMPLE_F32, buffer)
+    } finally {
+      pendingMemoryOpens.delete(pin)
+    }
+  }
+
   get nativeHandle(): NativeHandle {
     if (this.handle == null) throw new CrateAudioError('Decoder is closed', -8)
     return this.handle
@@ -450,11 +481,12 @@ export class Spectrum {
    * CA_FFT_BINS magnitudes. A shorter input (the end of a stream) is windowed
    * over its own length, as BASS did.
    */
-  run(frames: Float32Array, channels: number, out: Float32Array): void {
+  run(frames: Float32Array, channels: number, out: Float32Array, frameCount?: number): void {
     if (this.handle == null) throw new CrateAudioError('FFT is closed', -8)
-    const frameCount = Math.min(CA_FFT_SIZE, Math.floor(frames.length / channels))
-    if (frameCount <= 0 || out.length < CA_FFT_BINS) throw new CrateAudioError('FFT buffers too small', -1)
-    loadCrateAudio().fftRun(this.handle, frames, frameCount, channels, out)
+    const maxFrames = Math.floor(frames.length / channels)
+    const count = Math.min(CA_FFT_SIZE, frameCount !== undefined ? Math.min(frameCount, maxFrames) : maxFrames)
+    if (count <= 0 || out.length < CA_FFT_BINS) throw new CrateAudioError('FFT buffers too small', -1)
+    loadCrateAudio().fftRun(this.handle, frames, count, channels, out)
   }
 
   close(): void {
@@ -633,22 +665,31 @@ export function getOutputInfo(): NativeOutputInfo {
   }
 }
 
-/** Drains pending engine events. */
+/** Drains pending engine events in batches without allocating when idle. */
 export function pollEvents(): NativeEvent[] {
   const b = loadCrateAudio()
-  const events: NativeEvent[] = []
-  for (let guard = 0; guard < 256; guard++) {
-    const raw: Record<string, unknown> = {}
-    if (Number(b.pollEvent(raw, 1)) <= 0) break
-    events.push({
-      type: Number(raw.type),
-      playerId: Number(raw.player_id),
-      serial: Number(raw.serial),
-      decoder: BigInt(raw.decoder as number | bigint),
-      code: Number(raw.code),
-    })
+  let events: NativeEvent[] | null = null
+  let total = 0
+  while (total < MAX_POLL_EVENTS) {
+    const batchMax = Math.min(EVENT_BATCH_SIZE, MAX_POLL_EVENTS - total)
+    const count = Number(b.pollEvent(b.eventBatchBuffer, batchMax))
+    if (count <= 0) break
+    const n = Math.min(count, batchMax)
+    if (!events) events = []
+    for (let i = 0; i < n; i++) {
+      const raw = koffi.decode(b.eventBatchBuffer, i * b.eventSize, 'ca_event') as Record<string, unknown>
+      events.push({
+        type: Number(raw.type),
+        playerId: Number(raw.player_id),
+        serial: Number(raw.serial),
+        decoder: BigInt(raw.decoder as number | bigint),
+        code: Number(raw.code),
+      })
+    }
+    total += n
+    if (n < batchMax) break
   }
-  return events
+  return events ?? EMPTY_EVENTS
 }
 
 /**
@@ -661,6 +702,9 @@ export class NativePlayer {
   readonly id: number
   private readonly fftOut = new Float32Array(CA_FFT_BINS)
   private readonly levelsOut = new Float32Array(4)
+  private readonly eqFreqs = new Float32Array(32)
+  private readonly eqGains = new Float32Array(32)
+  private readonly statusRaw: Record<string, unknown> = {}
 
   constructor(isMain: boolean) {
     const b = loadCrateAudio()
@@ -720,7 +764,7 @@ export class NativePlayer {
   }
 
   status(): NativePlayerStatus {
-    const raw: Record<string, unknown> = {}
+    const raw = this.statusRaw
     loadCrateAudio().playerGetStatus(this.native, raw)
     return {
       state: Number(raw.state),
@@ -739,14 +783,23 @@ export class NativePlayer {
     loadCrateAudio().playerSetGain(this.native, gain)
   }
 
-  setEq(enabled: boolean, freqs: number[], gains: number[], bandwidthOctaves: number): void {
+  setEq(
+    enabled: boolean,
+    freqs: readonly number[] | Float32Array,
+    gains: readonly number[] | Float32Array,
+    bandwidthOctaves: number,
+  ): void {
     const count = Math.min(freqs.length, gains.length, 32)
+    for (let i = 0; i < count; i++) {
+      this.eqFreqs[i] = freqs[i]
+      this.eqGains[i] = gains[i]
+    }
     loadCrateAudio().playerSetEq(
       this.native,
       enabled ? 1 : 0,
       count,
-      Float32Array.from(freqs.slice(0, count)),
-      Float32Array.from(gains.slice(0, count)),
+      this.eqFreqs,
+      this.eqGains,
       bandwidthOctaves,
     )
   }

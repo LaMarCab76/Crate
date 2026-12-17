@@ -1,4 +1,4 @@
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, type UIEvent as ReactUIEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type UIEvent as ReactUIEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Album, Artist, Playlist } from '@shared/types/library'
 import { Sidebar } from './components/Sidebar'
 import { Toolbar } from './components/Toolbar'
@@ -7,11 +7,9 @@ import { PlayerPane } from './components/PlayerPane'
 import { PlayerBottomBar } from './components/PlayerBottomBar'
 import { LyricsSidePane } from './components/LyricsSidePane'
 import { UpNextToast } from './components/UpNextToast'
-import { NowPlayingFull } from './components/NowPlayingFull'
 import { LyricsCandidates } from './components/LyricsCandidates'
 import { ActivityCenter } from './components/ActivityCenter'
-import { DeviceConnectModal, type DeviceConnectTarget } from './components/DeviceConnectModal'
-import { LibrarySetupWizard } from './components/LibrarySetupWizard'
+import type { DeviceConnectTarget } from './components/DeviceConnectModal'
 import { useTrackActions } from './components/MediaActions'
 import { LibraryView } from './views/LibraryView'
 import { AlbumsView } from './views/AlbumsView'
@@ -20,14 +18,11 @@ import { ArtistsView } from './views/ArtistsView'
 import { ArtistView } from './views/ArtistView'
 import { PlaylistView } from './views/PlaylistView'
 import { SearchView } from './views/SearchView'
-import { SettingsView, type PlaybackSubTab, type SettingsMainTab } from './views/SettingsView'
-import { ImportView } from './views/ImportView'
+import type { PlaybackSubTab, SettingsMainTab } from './views/SettingsView'
 import { GenresView } from './views/GenresView'
-import { DevicesView, type DeviceDashboardTab } from './views/DevicesView'
-import { DeviceSyncView, type DeviceSyncTab } from './views/DeviceSyncView'
-import { DeviceLibraryView, type DeviceLibrarySection } from './views/DeviceLibraryView'
-import { MetadataFixView } from './views/MetadataFixView'
-import { DuplicateReviewView } from './views/DuplicateReviewView'
+import type { DeviceDashboardTab } from './views/DevicesView'
+import type { DeviceSyncTab } from './views/DeviceSyncView'
+import type { DeviceLibrarySection } from './views/DeviceLibraryView'
 import { useTweaks, useListPrefsStore } from './stores/settingsStore'
 import { useMetadataFixIntent, useNavIntentStore } from './stores/navIntentStore'
 import { useAlbumByUiId, useFavoriteTracks, useLibraryStore } from './stores/libraryStore'
@@ -44,8 +39,6 @@ import {
 import { installAutoHideScrollbars } from './utils/autoHideScrollbars'
 import { extractDominantColor, extractPalette } from './utils/colorExtract'
 import { vivify } from './utils/colorAdjust'
-import { ClassicPlayerBar } from './components/ClassicPlayerBar'
-import { DeclarativeInterface } from './interfaces/DeclarativeInterface'
 import { initializeInterfaceStore, useInterfaceStore } from './interfaces/interfaceStore'
 import { InterfaceBoundary } from './runtime/InterfaceBoundary'
 import { useInterfaceBridge } from './runtime/interfaceBridge'
@@ -53,6 +46,20 @@ import { panelLayout } from './runtime/panelLayout'
 import { resolveRoute, viewRoute, type View } from './runtime/navigation'
 import './styles/classic.css'
 import './runtime/interfaceHost.css'
+
+const loadClassicPlayerBar = () => import('./components/ClassicPlayerBar')
+const ClassicPlayerBar = lazy(() => loadClassicPlayerBar().then(m => ({ default: m.ClassicPlayerBar })))
+const NowPlayingFull = lazy(() => import('./components/NowPlayingFull').then(m => ({ default: m.NowPlayingFull })))
+const DeviceConnectModal = lazy(() => import('./components/DeviceConnectModal').then(m => ({ default: m.DeviceConnectModal })))
+const LibrarySetupWizard = lazy(() => import('./components/LibrarySetupWizard').then(m => ({ default: m.LibrarySetupWizard })))
+const DeclarativeInterface = lazy(() => import('./interfaces/DeclarativeInterface').then(m => ({ default: m.DeclarativeInterface })))
+const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })))
+const ImportView = lazy(() => import('./views/ImportView').then(m => ({ default: m.ImportView })))
+const DevicesView = lazy(() => import('./views/DevicesView').then(m => ({ default: m.DevicesView })))
+const DeviceSyncView = lazy(() => import('./views/DeviceSyncView').then(m => ({ default: m.DeviceSyncView })))
+const DeviceLibraryView = lazy(() => import('./views/DeviceLibraryView').then(m => ({ default: m.DeviceLibraryView })))
+const MetadataFixView = lazy(() => import('./views/MetadataFixView').then(m => ({ default: m.MetadataFixView })))
+const DuplicateReviewView = lazy(() => import('./views/DuplicateReviewView').then(m => ({ default: m.DuplicateReviewView })))
 
 export type { View } from './runtime/navigation'
 
@@ -271,6 +278,146 @@ function SettingsSectionTabs({
   )
 }
 
+type QueryableViewKind = 'library' | 'albums' | 'artists' | 'genres' | 'playlist' | 'favoriteTracks'
+
+function queryKindForView(view: View): QueryableViewKind | null {
+  switch (view.kind) {
+    case 'library': return 'library'
+    case 'albums': return 'albums'
+    case 'artists': return 'artists'
+    case 'genres': return 'genres'
+    case 'playlist': return 'playlist'
+    case 'favoriteTracks': return 'favoriteTracks'
+    default: return null
+  }
+}
+
+function AppToolbar({
+  view,
+  history,
+  idx,
+  onBack,
+  onForward,
+  onNavigate,
+  searchQuery,
+  onSearchQueryChange,
+  searchScope,
+  onSearchScopeChange,
+  sidebarOpen,
+  onToggleSidebar,
+  playerPaneOpen,
+  canTogglePlayerPane,
+  onTogglePlayerPane,
+  contentScrolled,
+}: {
+  view: View
+  history: View[]
+  idx: number
+  onBack: () => void
+  onForward: () => void
+  onNavigate: (v: View) => void
+  searchQuery: string
+  onSearchQueryChange: (query: string) => void
+  searchScope: 'global' | 'view'
+  onSearchScopeChange: (s: 'global' | 'view') => void
+  sidebarOpen: boolean
+  onToggleSidebar: () => void
+  playerPaneOpen: boolean
+  canTogglePlayerPane: boolean
+  onTogglePlayerPane: () => void
+  contentScrolled: boolean
+}) {
+  const currentViewQueryKind = queryKindForView(view)
+  const viewQueryable = currentViewQueryKind !== null
+  const viewQuery = useListPrefsStore(s => (currentViewQueryKind ? (s.listPrefs[currentViewQueryKind].query ?? '') : ''))
+  const rawSetListPrefs = useListPrefsStore(s => s.setListPrefs)
+  const setViewQuery = (q: string) => {
+    if (currentViewQueryKind) rawSetListPrefs(currentViewQueryKind, { query: q })
+  }
+
+  const activityOpen = useActivityCenterStore(s => s.open)
+  const toggleActivityPanel = useActivityCenterStore(s => s.togglePanel)
+  const activityActiveCount = useActivityCenterStore(s => {
+    let count = 0
+    for (const item of s.items) if (isActiveActivityStatus(item.status)) count += 1
+    return count
+  })
+  const activityUnreadCount = useActivityCenterStore(s => {
+    let count = 0
+    for (const item of s.items) if (!item.read) count += 1
+    return count
+  })
+
+  return (
+    <Toolbar
+      view={view}
+      history={history}
+      idx={idx}
+      onBack={onBack}
+      onForward={onForward}
+      onNavigate={onNavigate}
+      searchQuery={searchQuery}
+      onSearchQueryChange={onSearchQueryChange}
+      searchScope={searchScope}
+      onSearchScopeChange={onSearchScopeChange}
+      viewQuery={viewQuery}
+      onViewQueryChange={setViewQuery}
+      viewQueryable={viewQueryable}
+      sidebarOpen={sidebarOpen}
+      onToggleSidebar={onToggleSidebar}
+      playerPaneOpen={playerPaneOpen}
+      canTogglePlayerPane={canTogglePlayerPane}
+      onTogglePlayerPane={onTogglePlayerPane}
+      activityOpen={activityOpen}
+      activityActiveCount={activityActiveCount}
+      activityUnreadCount={activityUnreadCount}
+      onToggleActivityCenter={toggleActivityPanel}
+      contentScrolled={contentScrolled}
+    />
+  )
+}
+
+function OpenActivityCenter({
+  onAction,
+}: {
+  onAction: (actionId: ActivityActionId, item: ActivityItem) => void
+}) {
+  const activityItems = useActivityCenterStore(s => s.items)
+  const activityOpen = useActivityCenterStore(s => s.open)
+  const activityPinned = useActivityCenterStore(s => s.pinned)
+  const activityFullscreen = useActivityCenterStore(s => s.fullscreen)
+  const closeActivityPanel = useActivityCenterStore(s => s.closePanel)
+  const setActivityPinned = useActivityCenterStore(s => s.setPinned)
+  const setActivityFullscreen = useActivityCenterStore(s => s.setFullscreen)
+  const markActivityRead = useActivityCenterStore(s => s.markAllRead)
+  const clearResolvedActivity = useActivityCenterStore(s => s.clearResolved)
+
+  return (
+    <ActivityCenter
+      open={activityOpen}
+      pinned={activityPinned}
+      fullscreen={activityFullscreen}
+      items={activityItems}
+      onClose={closeActivityPanel}
+      onTogglePinned={() => setActivityPinned(!activityPinned)}
+      onToggleFullscreen={() => setActivityFullscreen(!activityFullscreen)}
+      onMarkAllRead={markActivityRead}
+      onClearResolved={clearResolvedActivity}
+      onAction={onAction}
+    />
+  )
+}
+
+function AppActivityCenter({
+  onAction,
+}: {
+  onAction: (actionId: ActivityActionId, item: ActivityItem) => void
+}) {
+  const activityOpen = useActivityCenterStore(s => s.open)
+  if (!activityOpen) return null
+  return <OpenActivityCenter onAction={onAction} />
+}
+
 export default function App() {
   const [tweak, setTweak] = useTweaks()
   // App is the persistent runtime. Only its presentation changes; audio, queue,
@@ -283,7 +430,10 @@ export default function App() {
   const [interfaceNotice, setInterfaceNotice] = useState<string | null>(null)
   useEffect(() => initializeInterfaceStore(), [])
   useEffect(() => { setHostRouteVisible(false); setExpanded(false) }, [interfaceSelection.activeId, interfaceSelection.activeRevision])
-  useEffect(() => { void window.api?.interfaces?.setChrome(interfaceBase).catch(() => {}) }, [interfaceBase])
+  useEffect(() => {
+    void window.api?.interfaces?.setChrome(interfaceBase).catch(() => {})
+    if (interfaceBase === 'classic') void loadClassicPlayerBar()
+  }, [interfaceBase])
   const [history, setHistory] = useState<View[]>([{ kind: 'library' }])
   const [idx, setIdx] = useState(0)
   const [expanded, setExpanded] = useState(false)
@@ -346,9 +496,6 @@ export default function App() {
   const viewAlbumFallbackTint = viewAlbum?.palette[1] ?? null
   const viewAlbumArtworkPath = viewAlbum?.artworkPath ?? null
 
-  const listPrefs = useListPrefsStore(s => s.listPrefs)
-  const rawSetListPrefs = useListPrefsStore(s => s.setListPrefs)
-
   const refresh = useLibraryStore(s => s.refresh)
   const loaded = useLibraryStore(s => s.loaded)
   const addFolder = useLibraryStore(s => s.addFolder)
@@ -364,18 +511,6 @@ export default function App() {
   const refreshUnknownVolume = useDeviceStore(s => s.refreshUnknownVolume)
   const ignoreVolume = useDeviceStore(s => s.ignoreVolume)
   const selectedDeviceId = useDeviceStore(s => s.selectedDeviceId)
-  const activityItems = useActivityCenterStore(s => s.items)
-  const activityOpen = useActivityCenterStore(s => s.open)
-  const activityPinned = useActivityCenterStore(s => s.pinned)
-  const activityFullscreen = useActivityCenterStore(s => s.fullscreen)
-  const toggleActivityPanel = useActivityCenterStore(s => s.togglePanel)
-  const closeActivityPanel = useActivityCenterStore(s => s.closePanel)
-  const setActivityPinned = useActivityCenterStore(s => s.setPinned)
-  const setActivityFullscreen = useActivityCenterStore(s => s.setFullscreen)
-  const markActivityRead = useActivityCenterStore(s => s.markAllRead)
-  const clearResolvedActivity = useActivityCenterStore(s => s.clearResolved)
-  const completeActivity = useActivityCenterStore(s => s.completeActivity)
-  const upsertActivity = useActivityCenterStore(s => s.upsert)
   const nowTrack = usePlaybackStore(s => s.currentTrack)
   const playbackStatus = usePlaybackStore(s => s.status)
   const nowAlbum = useAlbumByUiId(nowTrack?.albumId)
@@ -423,28 +558,6 @@ export default function App() {
     : (tweak.playerTintSource === 'preset' || tweak.playerTintSource === 'custom') ? tweak.playerTintColor
     : null
   ), [tweak.playerTintSource, tweak.playerTintColor, playingTint])
-  const activityActiveCount = activityItems.filter(item => isActiveActivityStatus(item.status)).length
-  const activityUnreadCount = activityItems.filter(item => !item.read).length
-
-  // Which listPrefs key corresponds to the current view for contextual search.
-  // Views that don't support text filtering (album detail, artist detail, recent,
-  // settings, etc.) return null and the scope toggle is hidden.
-  const currentViewQueryKind = (() => {
-    switch (view.kind) {
-      case 'library': return 'library' as const
-      case 'albums': return 'albums' as const
-      case 'artists': return 'artists' as const
-      case 'genres': return 'genres' as const
-      case 'playlist': return 'playlist' as const
-      case 'favoriteTracks': return 'favoriteTracks' as const
-      default: return null
-    }
-  })()
-  const viewQueryable = currentViewQueryKind !== null
-  const viewQuery = currentViewQueryKind ? (listPrefs[currentViewQueryKind].query ?? '') : ''
-  const setViewQuery = (q: string) => {
-    if (currentViewQueryKind) rawSetListPrefs(currentViewQueryKind, { query: q })
-  }
 
   useEffect(() => {
     sidebarWidthRef.current = sidebarWidth
@@ -460,16 +573,30 @@ export default function App() {
   // resized so nothing trails behind the sidebar.
   useEffect(() => {
     let settleTimer: number | undefined
+    let resizeRaf: number | undefined
+    let resizing = false
     const onResize = () => {
-      setViewportWidth(window.innerWidth)
-      setIsResizingWindow(true)
+      if (!resizing) {
+        resizing = true
+        setIsResizingWindow(true)
+      }
+      if (resizeRaf === undefined) {
+        resizeRaf = window.requestAnimationFrame(() => {
+          resizeRaf = undefined
+          setViewportWidth(window.innerWidth)
+        })
+      }
       window.clearTimeout(settleTimer)
-      settleTimer = window.setTimeout(() => setIsResizingWindow(false), WINDOW_RESIZE_SETTLE_MS)
+      settleTimer = window.setTimeout(() => {
+        resizing = false
+        setIsResizingWindow(false)
+      }, WINDOW_RESIZE_SETTLE_MS)
     }
     window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('resize', onResize)
       window.clearTimeout(settleTimer)
+      if (resizeRaf !== undefined) window.cancelAnimationFrame(resizeRaf)
     }
   }, [])
 
@@ -669,8 +796,9 @@ export default function App() {
   }
 
   const finishActivityNavigation = () => {
-    if (activityFullscreen) setActivityFullscreen(false)
-    if (!activityPinned) closeActivityPanel()
+    const activity = useActivityCenterStore.getState()
+    if (activity.fullscreen) activity.setFullscreen(false)
+    if (!activity.pinned) activity.closePanel()
   }
 
   const openSettingsFromActivity = (tab: SettingsMainTab, playbackTab?: PlaybackSubTab) => {
@@ -681,7 +809,7 @@ export default function App() {
   }
 
   const activityError = (item: ActivityItem, err: unknown) => {
-    upsertActivity({
+    useActivityCenterStore.getState().upsert({
       id: item.id,
       category: item.category,
       status: 'error',
@@ -701,7 +829,7 @@ export default function App() {
       if (!rootPath) throw new Error('No se pudo identificar el volumen de esta actividad.')
       const volume = await refreshUnknownVolume(rootPath)
       if (!volume) {
-        completeActivity(item.id, 'El volumen ya fue clasificado o no está conectado.')
+        useActivityCenterStore.getState().completeActivity(item.id, 'El volumen ya fue clasificado o no está conectado.')
       }
       return volume
     }
@@ -743,7 +871,7 @@ export default function App() {
         try {
           const volume = await currentUnknownVolume()
           if (!volume) break
-          setActivityFullscreen(false)
+          useActivityCenterStore.getState().setFullscreen(false)
           setConnectTarget({
             token: volume.token,
             displayPath: volume.rootPath,
@@ -760,7 +888,7 @@ export default function App() {
           if (!volume) break
           await addFolder(volume.token)
           await refreshDeviceVolumes()
-          completeActivity(item.id, 'Volumen agregado como biblioteca.')
+          useActivityCenterStore.getState().completeActivity(item.id, 'Volumen agregado como biblioteca.')
         } catch (err) {
           activityError(item, err)
         }
@@ -770,7 +898,7 @@ export default function App() {
           const volume = await currentUnknownVolume()
           if (!volume) break
           await ignoreVolume(volume.token)
-          completeActivity(item.id, 'Volumen ignorado.')
+          useActivityCenterStore.getState().completeActivity(item.id, 'Volumen ignorado.')
         } catch (err) {
           activityError(item, err)
         }
@@ -966,6 +1094,11 @@ export default function App() {
     }
   }, [viewAlbum, idx, viewedAlbum?.tracks.length, viewedAlbum, viewAlbumTrackCount])
 
+  // Only borrow the player tint when viewing an album that lacks its own
+  // artwork, so track changes never re-trigger color extraction for albums
+  // with covers.
+  const albumBorrowedTint = viewAlbum && !viewAlbumArtworkPath && nowTrack ? playerCurrentTint : null
+
   // Album view tint follows the album being shown (independent of playback).
   // Vivified so it lands in the same saturated/mid-lightness range as the
   // playing-track tint.
@@ -984,11 +1117,11 @@ export default function App() {
     // as a brief placeholder until extraction resolves.
     const fallback = viewAlbumArtworkPath
       ? vivify(viewAlbumFallbackTint)
-      : ((nowTrack ? playerCurrentTint : null) ?? vivify(viewAlbumFallbackTint))
+      : (albumBorrowedTint ?? vivify(viewAlbumFallbackTint))
     setAlbumTint(fallback)
     setAlbumWash(viewAlbumArtworkPath
       ? viewAlbumFallbackTint
-      : ((nowTrack ? playerCurrentTint : null) ?? viewAlbumFallbackTint))
+      : (albumBorrowedTint ?? viewAlbumFallbackTint))
     // Synthetic palette placeholder (final value when there's no artwork); the
     // extracted palette overwrites it below once it resolves.
     setAlbumPalette(viewAlbum.palette.map(c => vivify(c) ?? c))
@@ -1010,7 +1143,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [viewAlbum, viewAlbumArtworkPath, viewAlbumFallbackTint, playerCurrentTint, nowTrack])
+  }, [viewAlbum, viewAlbumArtworkPath, viewAlbumFallbackTint, albumBorrowedTint])
 
   const sidebarKey = (() => {
     switch (view.kind) {
@@ -1044,21 +1177,25 @@ export default function App() {
     const maxWidth = Number.isFinite(fitCap)
       ? clamp(Math.floor(fitCap), SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
       : SIDEBAR_WIDTH_MAX
+    const shellLeft = shellAtStart?.getBoundingClientRect().left ?? 0
 
-    // The sidebar card is pinned to the window's left edge.
+    // The sidebar card is pinned to the window's left edge. Update the CSS var
+    // directly during drag so pointermove causes zero React re-renders, then
+    // commit state once on pointerup.
     const onMove = (e: globalThis.PointerEvent) => {
       const shell = windowRef.current
       if (!shell) return
-      const rect = shell.getBoundingClientRect()
-      const nextWidth = clamp(Math.round(e.clientX - rect.left), SIDEBAR_WIDTH_MIN, maxWidth)
+      const nextWidth = clamp(Math.round(e.clientX - shellLeft), SIDEBAR_WIDTH_MIN, maxWidth)
       sidebarWidthRef.current = nextWidth
-      setSidebarWidth(nextWidth)
+      shell.style.setProperty('--gl-sb-pref', `${nextWidth}px`)
     }
 
     const stop = () => {
       document.removeEventListener('pointermove', onMove)
       document.removeEventListener('pointerup', stop)
+      document.removeEventListener('pointercancel', stop)
       document.body.style.userSelect = ''
+      setSidebarWidth(sidebarWidthRef.current)
       setIsResizingSidebar(false)
 
       try {
@@ -1070,28 +1207,52 @@ export default function App() {
     document.body.style.userSelect = 'none'
     document.addEventListener('pointermove', onMove)
     document.addEventListener('pointerup', stop)
+    document.addEventListener('pointercancel', stop)
   }
 
   const beginLyricsSideResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!showLyricsSidePane) return
     event.preventDefault()
-    event.currentTarget.setPointerCapture?.(event.pointerId)
+    const handleEl = event.currentTarget
+    handleEl.setPointerCapture?.(event.pointerId)
 
     // The handle is centered on the lyrics card's left edge; the card's right
     // edge (next to the player card, or the dock edge) stays put while dragging.
-    const handleRect = event.currentTarget.getBoundingClientRect()
+    const handleRect = handleEl.getBoundingClientRect()
     const cardRight = handleRect.left + handleRect.width / 2 + effectiveLyricsWidth
+    const shellAtStart = windowRef.current
+    const lyricsPaneEl = shellAtStart?.querySelector<HTMLElement>('.lyrics-side-pane') ?? null
+    const lyricsRightOffset = interfaceBase === 'classic' ? 0 : lyricsCardRight
+    const playerOffset = playerCardShown ? PLAYER_CARD_WIDTH : 0
+
+    const applyLyricsDragGeometry = (widthPx: number) => {
+      lyricsPaneEl?.style.setProperty('--lyrics-side-w', `${widthPx}px`)
+      handleEl.style.right = `${lyricsRightOffset + widthPx}px`
+      windowRef.current?.style.setProperty('--gl-content-r', `${playerOffset + widthPx + DOCK_CONTENT_GAP}px`)
+    }
 
     const onMove = (e: globalThis.PointerEvent) => {
       const nextWidth = clamp(Math.round(cardRight - e.clientX), LYRICS_SIDE_WIDTH_MIN, LYRICS_SIDE_WIDTH_MAX)
       lyricsSideWidthRef.current = nextWidth
-      setLyricsSideWidth(nextWidth)
+      applyLyricsDragGeometry(nextWidth)
     }
 
     const stop = () => {
       document.removeEventListener('pointermove', onMove)
       document.removeEventListener('pointerup', stop)
+      document.removeEventListener('pointercancel', stop)
       document.body.style.userSelect = ''
+
+      const committed = panelLayout({
+        width: viewportWidth,
+        sidebarWidth: sidebarWidthRef.current,
+        sidebarOpen: sidebarPreferredOpen,
+        playerOpen: playerPaneOpen && canShowPlayerPane,
+        lyricsOpen: true,
+        lyricsWidth: lyricsSideWidthRef.current,
+      })
+      applyLyricsDragGeometry(committed.lyricsWidth)
+      setLyricsSideWidth(lyricsSideWidthRef.current)
       setIsResizingLyricsSide(false)
 
       try {
@@ -1103,6 +1264,7 @@ export default function App() {
     document.body.style.userSelect = 'none'
     document.addEventListener('pointermove', onMove)
     document.addEventListener('pointerup', stop)
+    document.addEventListener('pointercancel', stop)
   }
 
   function renderContent(view: View = history[idx]) {
@@ -1191,14 +1353,19 @@ export default function App() {
   const navigateInterface = (route: string) => {
     navigate(resolveRoute(route, useLibraryStore.getState()))
   }
-  useInterfaceBridge(navigateInterface, viewRoute(view))
-  const showProgrammedInterface = customSelected && interfacePackage?.manifest.kind === 'code' && !hostRouteVisible
+  const isProgrammedInterfaceActive = customSelected && interfacePackage?.manifest.kind === 'code'
+  const showProgrammedInterface = isProgrammedInterfaceActive && !hostRouteVisible
+  useInterfaceBridge(navigateInterface, viewRoute(view), isProgrammedInterfaceActive)
   useEffect(() => {
     if (!window.api?.interfaces) return
+    if (!showProgrammedInterface) {
+      void window.api.interfaces.setGuestVisible(false).catch(() => {})
+      return
+    }
     let visible: boolean | undefined
     const sync = () => {
       const covered = !!document.querySelector('.modal-backdrop, [aria-modal="true"], .context-menu, .activity-center.fullscreen, .np-full')
-      const next = showProgrammedInterface && !covered
+      const next = !covered
       if (next !== visible) { visible = next; void window.api.interfaces.setGuestVisible(next).catch(() => {}) }
     }
     sync()
@@ -1328,7 +1495,7 @@ export default function App() {
         )}
 
         <div className={`main-area ${sidebarOpen ? 'with-sidebar' : 'without-sidebar'}`}>
-          <Toolbar
+          <AppToolbar
             view={view}
             history={history}
             idx={idx}
@@ -1339,30 +1506,14 @@ export default function App() {
             onSearchQueryChange={setSearchQuery}
             searchScope={searchScope}
             onSearchScopeChange={setSearchScope}
-            viewQuery={viewQuery}
-            onViewQueryChange={setViewQuery}
-            viewQueryable={viewQueryable}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => { if (sidebarOpen) setSidebarOpen(false); else { setSidebarOpen(true); setLyricsSidePaneOpen(false) } }}
             playerPaneOpen={isPlayerPaneOpen}
             canTogglePlayerPane={canShowPlayerPane}
             onTogglePlayerPane={() => setPlayerPaneOpen(open => !open)}
-            activityOpen={activityOpen}
-            activityActiveCount={activityActiveCount}
-            activityUnreadCount={activityUnreadCount}
-            onToggleActivityCenter={toggleActivityPanel}
             contentScrolled={interfaceBase === 'classic' || contentScrolled}
           />
-          <ActivityCenter
-            open={activityOpen}
-            pinned={activityPinned}
-            fullscreen={activityFullscreen}
-            items={activityItems}
-            onClose={closeActivityPanel}
-            onTogglePinned={() => setActivityPinned(!activityPinned)}
-            onToggleFullscreen={() => setActivityFullscreen(!activityFullscreen)}
-            onMarkAllRead={markActivityRead}
-            onClearResolved={clearResolvedActivity}
+          <AppActivityCenter
             onAction={(actionId, item) => { void handleActivityAction(actionId, item) }}
           />
           {interfaceBase === 'classic' && <div className="classic-section-nav">{sectionNavigation}</div>}
@@ -1372,7 +1523,7 @@ export default function App() {
             onScroll={handleContentScroll}
           >
             {interfaceBase !== 'classic' && sectionNavigation}
-            {renderContent()}
+            <Suspense fallback={null}>{renderContent()}</Suspense>
           </div>
           {/* Frosted edge the content scrolls under, behind the toolbar. */}
           <div className="gl-scroll-edge" aria-hidden="true" />
@@ -1380,7 +1531,6 @@ export default function App() {
 
         {!duplicateReviewOpen && (playerPaneVisible || lyricsSidePaneVisible) && (
           <div className="np-dock-lateral">
-            {interfaceBase === 'classic' && <><div className="pane-bg-canvas" aria-hidden="true"><div className="np-bg-blob np-bg-blob-a" /><div className="np-bg-blob np-bg-blob-b" /><div className="np-bg-blob np-bg-blob-c" /><div className="np-bg-blob np-bg-blob-d" /></div><div className="pane-bg-scrim" aria-hidden="true" /></>}
             {playerPaneVisible && (
               <PlayerPane
                 isOpen={isPlayerPaneOpen}
@@ -1425,20 +1575,22 @@ export default function App() {
           } ${bottomPlayerEntering && !(isBottomPlayerClosing || bottomPlayerClosing) ? 'entering' : ''}`}>
             {!expanded && !isBottomPlayerClosing && !bottomPlayerClosing && <UpNextToast variant="bottom" />}
             <div className="player-dock-inner">
-              <SelectedPlayerBar
-                closing={isBottomPlayerClosing || bottomPlayerClosing}
-                viewKey={view}
-                onExpand={() => {
-                  setLyricsSidePaneOpen(false)
-                  setExpanded(true)
-                }}
-                onShowPanel={() => setPlayerPaneOpen(true)}
-                onOpenTrackMenu={islandTrackActions.openTrackMenu}
-                lyricsSidePaneOpen={lyricsSidePaneOpen && canShowPlayerPane}
-                onToggleLyricsSidePane={() => setLyricsSidePaneOpen(open => !open)}
-                onOpenAlbum={album => navigate({ kind: 'album', album })}
-                onOpenArtist={artist => navigate({ kind: 'artist', artist })}
-              />
+              <Suspense fallback={null}>
+                <SelectedPlayerBar
+                  closing={isBottomPlayerClosing || bottomPlayerClosing}
+                  viewKey={view}
+                  onExpand={() => {
+                    setLyricsSidePaneOpen(false)
+                    setExpanded(true)
+                  }}
+                  onShowPanel={() => setPlayerPaneOpen(true)}
+                  onOpenTrackMenu={islandTrackActions.openTrackMenu}
+                  lyricsSidePaneOpen={lyricsSidePaneOpen && canShowPlayerPane}
+                  onToggleLyricsSidePane={() => setLyricsSidePaneOpen(open => !open)}
+                  onOpenAlbum={album => navigate({ kind: 'album', album })}
+                  onOpenArtist={artist => navigate({ kind: 'artist', artist })}
+                />
+              </Suspense>
             </div>
           </div>
         )}
@@ -1446,10 +1598,12 @@ export default function App() {
           <div className="if-host-canvas">
             <InterfaceBoundary key={`${interfaceSelection.activeId}:${interfaceSelection.activeRevision}`} onRecover={() => interfaceAction(() => useInterfaceStore.getState().activate('crate-glass'))}>
               {interfacePackage?.manifest.kind === 'declarative' ? (
-                <DeclarativeInterface manifest={interfacePackage.manifest} onNavigateHost={navigateInterface} renderHostView={route => {
-                  try { return renderContent(resolveRoute(route, useLibraryStore.getState())) }
-                  catch (error) { return <div className="if-recovery" role="alert">{error instanceof Error ? error.message : 'Pantalla no disponible.'}</div> }
-                }} />
+                <Suspense fallback={<div className="if-recovery">Cargando interfaz…</div>}>
+                  <DeclarativeInterface manifest={interfacePackage.manifest} onNavigateHost={navigateInterface} renderHostView={route => {
+                    try { return <Suspense fallback={null}>{renderContent(resolveRoute(route, useLibraryStore.getState()))}</Suspense> }
+                    catch (error) { return <div className="if-recovery" role="alert">{error instanceof Error ? error.message : 'Pantalla no disponible.'}</div> }
+                  }} />
+                </Suspense>
               ) : <div className="if-recovery">{interfacePackage ? 'Cargando interfaz programada…' : 'Cargando interfaz…'}</div>}
             </InterfaceBoundary>
           </div>
@@ -1468,28 +1622,34 @@ export default function App() {
         {islandTrackActions.elements}
 
         {!duplicateReviewOpen && expanded && nowTrack && (
-          <NowPlayingFull onCollapse={() => setExpanded(false)} />
+          <Suspense fallback={null}>
+            <NowPlayingFull onCollapse={() => setExpanded(false)} />
+          </Suspense>
         )}
 
         {!duplicateReviewOpen && <LyricsCandidates />}
         {setupWizardOpen && (
-          <LibrarySetupWizard
-            onComplete={async () => {
-              await Promise.all([loadLibraryLocations(), refresh()])
-              setSetupWizardOpen(false)
-            }}
-          />
+          <Suspense fallback={null}>
+            <LibrarySetupWizard
+              onComplete={async () => {
+                await Promise.all([loadLibraryLocations(), refresh()])
+                setSetupWizardOpen(false)
+              }}
+            />
+          </Suspense>
         )}
         {connectTarget && (
-          <DeviceConnectModal
-            target={connectTarget}
-            artworkMaxEdge={tweak.deviceArtworkMaxEdge}
-            onConnected={device => {
-              setConnectTarget(null)
-              navigate({ kind: 'device', deviceId: device.id, section: 'dashboard' })
-            }}
-            onClose={() => setConnectTarget(null)}
-          />
+          <Suspense fallback={null}>
+            <DeviceConnectModal
+              target={connectTarget}
+              artworkMaxEdge={tweak.deviceArtworkMaxEdge}
+              onConnected={device => {
+                setConnectTarget(null)
+                navigate({ kind: 'device', deviceId: device.id, section: 'dashboard' })
+              }}
+              onClose={() => setConnectTarget(null)}
+            />
+          </Suspense>
         )}
       </div>
     </div>

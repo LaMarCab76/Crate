@@ -10,11 +10,29 @@ const PLAYBACK_CACHE_MAX_MAX_BYTES = 100 * 1024 * 1024 * 1024
 const MAX_BYTES_KEY = 'max_bytes'
 const TABLE_BARS_FPS = 60
 const TABLE_BARS_BANDS = 5
+const EMPTY_SPECTRUM_PREVIEW = Buffer.alloc(0)
 
 export interface TrackCacheFingerprint {
   fileSize: number | null
   fileMtimeMs: number | null
   trackDateModified: string | null
+}
+
+export interface TrackLoudnessMeta {
+  peakDb: number | null
+  drApprox: number | null
+  hasRow: boolean
+}
+
+interface PlaybackLoudnessMetaRow {
+  analysis_version: number
+  track_path: string
+  file_size: number | null
+  file_mtime_ms: number | null
+  track_date_modified: string | null
+  waveform_buckets: number
+  dr_approx: number
+  peak_db: number
 }
 
 interface PlaybackAnalysisCacheRow {
@@ -68,7 +86,7 @@ function clampCacheBytes(value: number): number {
   )
 }
 
-function encodeUnit16(values: number[]): Buffer {
+function encodeUnit16(values: Float32Array | number[]): Buffer {
   const buf = Buffer.allocUnsafe(values.length * 2)
   for (let i = 0; i < values.length; i++) {
     const value = Math.max(0, Math.min(1, values[i] ?? 0))
@@ -77,14 +95,17 @@ function encodeUnit16(values: number[]): Buffer {
   return buf
 }
 
-function decodeUnit16(buf: Buffer, count: number): number[] {
-  const out = new Array(count).fill(0)
+function decodeUnit16(buf: Buffer, count: number): Float32Array {
+  const out = new Float32Array(count)
   const readable = Math.min(count, Math.floor(buf.length / 2))
   for (let i = 0; i < readable; i++) out[i] = buf.readUInt16LE(i * 2) / 65535
   return out
 }
 
-function encodeUnit8(values: number[]): Buffer {
+function encodeUnit8(values: Uint8Array | Float32Array | number[]): Buffer {
+  if (values instanceof Uint8Array) {
+    return Buffer.from(values.buffer, values.byteOffset, values.byteLength)
+  }
   const buf = Buffer.allocUnsafe(values.length)
   for (let i = 0; i < values.length; i++) {
     const value = Math.max(0, Math.min(1, values[i] ?? 0))
@@ -93,10 +114,13 @@ function encodeUnit8(values: number[]): Buffer {
   return buf
 }
 
-function decodeUnit8(buf: Buffer, count: number): number[] {
-  const out = new Array(count).fill(0)
-  const readable = Math.min(count, buf.length)
-  for (let i = 0; i < readable; i++) out[i] = buf[i] / 255
+function decodeUnit8(buf: Buffer, count: number): Uint8Array {
+  if (buf.byteLength === count) {
+    return new Uint8Array(buf.buffer, buf.byteOffset, count)
+  }
+  const out = new Uint8Array(count)
+  const readable = Math.min(count, buf.byteLength)
+  out.set(buf.subarray(0, readable))
   return out
 }
 
@@ -113,6 +137,7 @@ function sameNullableText(a: string | null, b: string | null): boolean {
 export class PlaybackAnalysisRepo {
   private db: BetterSqliteDatabase
   private stmtGet: Statement
+  private stmtGetLoudnessMeta: Statement
   private stmtTouch: Statement
   private stmtDeleteAnalysis: Statement
   private stmtGetTableBars: Statement
@@ -132,6 +157,19 @@ export class PlaybackAnalysisRepo {
     this.stmtGet = db.prepare<[number], PlaybackAnalysisCacheRow>(
       `SELECT * FROM playback_analysis_cache WHERE track_id = ?`,
     )
+    this.stmtGetLoudnessMeta = db.prepare<[number], PlaybackLoudnessMetaRow>(`
+      SELECT
+        analysis_version,
+        track_path,
+        file_size,
+        file_mtime_ms,
+        track_date_modified,
+        waveform_buckets,
+        dr_approx,
+        peak_db
+      FROM playback_analysis_cache
+      WHERE track_id = ?
+    `)
     this.stmtTouch = db.prepare(`UPDATE playback_analysis_cache SET last_accessed_at = ? WHERE track_id = ?`)
     this.stmtDeleteAnalysis = db.prepare(`DELETE FROM playback_analysis_cache WHERE track_id = ?`)
     this.stmtGetTableBars = db.prepare<[number], PlaybackTableBarsCacheRow>(
@@ -246,8 +284,7 @@ export class PlaybackAnalysisRepo {
   setMaxBytes(maxBytes: number, protectedTrackId: number | null = null): PlaybackCacheStats {
     const clamped = clampCacheBytes(maxBytes)
     this.stmtSetSetting.run(MAX_BYTES_KEY, String(clamped), new Date().toISOString())
-    this.prune(protectedTrackId)
-    return this.stats()
+    return this.prune(protectedTrackId)
   }
 
   stats(): PlaybackCacheStats {
@@ -265,7 +302,35 @@ export class PlaybackAnalysisRepo {
       this.stmtClearTableBars.run()
     })
     tx()
-    return this.stats()
+    return {
+      maxBytes: this.getMaxBytes(),
+      usedBytes: 0,
+      entries: 0,
+    }
+  }
+
+  getLoudnessMeta(track: DbTrack, buckets: number, fingerprint: TrackCacheFingerprint): TrackLoudnessMeta {
+    const row = this.stmtGetLoudnessMeta.get(track.id) as PlaybackLoudnessMetaRow | undefined
+    if (!row) return { peakDb: null, drApprox: null, hasRow: false }
+
+    const stale =
+      row.analysis_version !== PLAYBACK_ANALYSIS_VERSION ||
+      row.waveform_buckets !== buckets ||
+      row.track_path !== track.path ||
+      !sameNullableNumber(row.file_size, fingerprint.fileSize) ||
+      !sameNullableNumber(row.file_mtime_ms, fingerprint.fileMtimeMs) ||
+      !sameNullableText(row.track_date_modified, fingerprint.trackDateModified)
+
+    if (stale) {
+      this.deleteAnalysis(track.id)
+      return { peakDb: null, drApprox: null, hasRow: false }
+    }
+
+    return {
+      peakDb: row.peak_db,
+      drApprox: row.dr_approx,
+      hasRow: true,
+    }
   }
 
   getValid(track: DbTrack, buckets: number, fingerprint: TrackCacheFingerprint): PlaybackAnalysisResult | null {
@@ -336,6 +401,7 @@ export class PlaybackAnalysisRepo {
         durationSec: row.duration_sec,
         complete: true,
         values,
+        quantized: true,
       }
     } catch {
       this.deleteTableBars(track.id)
@@ -350,9 +416,8 @@ export class PlaybackAnalysisRepo {
     protectedTrackIds: Array<number | null> = [track.id],
   ): PlaybackCacheStats {
     const waveformPeaks = gzipSync(encodeUnit16(result.peaks))
-    const spectrumPreview = gzipSync(Buffer.alloc(0))
     const now = new Date().toISOString()
-    const byteSize = waveformPeaks.length + spectrumPreview.length
+    const byteSize = waveformPeaks.length
 
     this.stmtUpsert.run({
       trackId: track.id,
@@ -365,7 +430,7 @@ export class PlaybackAnalysisRepo {
       spectrumBins: 0,
       spectrumFrames: 0,
       waveformPeaks,
-      spectrumPreview,
+      spectrumPreview: EMPTY_SPECTRUM_PREVIEW,
       drApprox: result.drApprox,
       peakDb: result.peakDb,
       byteSize,
@@ -373,8 +438,7 @@ export class PlaybackAnalysisRepo {
       lastAccessedAt: now,
     })
 
-    this.prune(protectedTrackIds)
-    return this.stats()
+    return this.prune(protectedTrackIds)
   }
 
   saveTableBars(
@@ -405,8 +469,7 @@ export class PlaybackAnalysisRepo {
       lastAccessedAt: now,
     })
 
-    this.prune(protectedTrackIds)
-    return this.stats()
+    return this.prune(protectedTrackIds)
   }
 
   deleteAnalysis(trackId: number): void {
@@ -418,9 +481,8 @@ export class PlaybackAnalysisRepo {
   }
 
   prune(protectedTrackIds: number | Array<number | null> | null = null): PlaybackCacheStats {
-    const maxBytes = this.getMaxBytes()
-    let stats = this.stats()
-    if (stats.usedBytes <= maxBytes) return stats
+    const stats = this.stats()
+    if (stats.usedBytes <= stats.maxBytes) return stats
 
     const protectedSet = new Set(
       (Array.isArray(protectedTrackIds) ? protectedTrackIds : [protectedTrackIds])
@@ -428,20 +490,25 @@ export class PlaybackAnalysisRepo {
     )
     const candidates = (this.stmtPruneCandidates.all() as PruneCandidate[])
       .filter(row => !protectedSet.has(row.track_id))
+    let usedBytes = stats.usedBytes
+    let entries = stats.entries
     const tx = this.db.transaction((rows: PruneCandidate[]) => {
-      let usedBytes = stats.usedBytes
       for (const row of rows) {
-        if (usedBytes <= maxBytes) break
-        if (row.cache_type === 'table_bars') {
-          this.stmtDeleteTableBars.run(row.track_id)
-        } else {
-          this.stmtDeleteAnalysis.run(row.track_id)
+        if (usedBytes <= stats.maxBytes) break
+        const res = row.cache_type === 'table_bars'
+          ? this.stmtDeleteTableBars.run(row.track_id)
+          : this.stmtDeleteAnalysis.run(row.track_id)
+        if (res.changes > 0) {
+          usedBytes -= row.byte_size
+          entries -= res.changes
         }
-        usedBytes -= row.byte_size
       }
     })
     tx(candidates)
-    stats = this.stats()
-    return stats
+    return {
+      maxBytes: stats.maxBytes,
+      usedBytes: Math.max(0, usedBytes),
+      entries: Math.max(0, entries),
+    }
   }
 }

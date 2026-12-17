@@ -66,8 +66,18 @@ type MissingDbTrackColumn = Exclude<keyof DbTrack, typeof DB_TRACK_COLUMN_NAMES[
 type AssertCompleteDbTrackProjection<T extends never> = T
 export type DbTrackProjectionCoverage = AssertCompleteDbTrackProjection<MissingDbTrackColumn>
 
-export function dbTrackSelectColumns(alias?: string): string {
+export interface DbTrackSelectOptions {
+  includeArtworkData?: boolean
+}
+
+export function dbTrackSelectColumns(alias?: string, opts: DbTrackSelectOptions = {}): string {
+  const { includeArtworkData = false } = opts
   return DB_TRACK_COLUMN_NAMES
-    .map(column => alias ? `${alias}.${column}` : column)
+    .map(column => {
+      if (column === 'artwork_data' && !includeArtworkData) {
+        return 'NULL AS artwork_data'
+      }
+      return alias ? `${alias}.${column}` : column
+    })
     .join(', ')
 }

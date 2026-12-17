@@ -4,11 +4,12 @@
 
 import { create } from 'zustand'
 import { useShallow } from 'zustand/shallow'
-import { useMemo } from 'react'
 import type { Album, Artist, Pattern, Playlist, Track } from '@shared/types/library'
 import type { DbFolder, DbTrack } from '@shared/types/db'
 import type {
   ImportProgressEvent,
+  LibraryChangedEvent,
+  ListTracksOpts,
   MetadataCompletionApplyRequest,
   MetadataCompletionApplyResult,
   MetadataCompletionPreview,
@@ -26,6 +27,8 @@ import {
   dbToUiArtist,
   dbToUiPlaylist,
   dbToUiTrack,
+  parseAddedTs,
+  type AlbumWithTs,
   type UiGenre,
 } from './adapters'
 import { usePlaybackStore } from './playbackStore'
@@ -34,7 +37,7 @@ import { useActivityCenterStore } from './activityCenterStore'
 import { useLibraryLocationsStore } from './libraryLocationsStore'
 import { runTrackDeletionLifecycle } from '@renderer/utils/trackDeletionLifecycle'
 import { useTweakStore } from './settingsStore'
-import { buildDisplayedArtists } from '@renderer/utils/artistDisplay'
+import { buildDisplayedArtists, type ArtistCreditSource } from '@renderer/utils/artistDisplay'
 
 const TRACK_NO_WITHOUT = Number.MAX_SAFE_INTEGER
 const DISC_NO_WITHOUT = Number.MAX_SAFE_INTEGER
@@ -98,12 +101,14 @@ function buildUnresolvedAlbum(albumId: string, tracks: Track[]): Album {
   const title = sorted[0]?.albumTitle || UNRESOLVED_ALBUM_LABEL
   const genre = sorted[0]?.genre || ''
   const year = sorted[0]?.year || 0
-  return {
+  const added = latestTrackAddedDateInAlbum(tracks)
+  const album: AlbumWithTs = {
     id: albumId,
     title,
     artist: inferUnresolvedAlbumArtist(sorted),
     year,
-    added: latestTrackAddedDateInAlbum(tracks),
+    added,
+    addedTs: parseAddedTs(added),
     seed,
     palette: palette(seed),
     pattern: patternFor(seed),
@@ -111,6 +116,7 @@ function buildUnresolvedAlbum(albumId: string, tracks: Track[]): Album {
     tracks: sorted,
     artworkPath: sorted[0]?.artworkPath,
   }
+  return album
 }
 
 function compareTrackNumberAsc(a: Track, b: Track): number {
@@ -163,6 +169,7 @@ clearLegacyActiveLibraryScope()
 interface LibraryState {
   tracks: Track[]
   albums: Album[]
+  albumsById: Map<string, Album>
   artists: Artist[]
   genres: UiGenre[]
   playlists: Playlist[]
@@ -196,6 +203,7 @@ interface LibraryState {
 export const useLibraryStore = create<LibraryState>((set, get) => ({
   tracks: [],
   albums: [],
+  albumsById: new Map<string, Album>(),
   artists: [],
   genres: [],
   playlists: [],
@@ -233,14 +241,46 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         ])
 
       const rawDbTracks: DbTrack[] = []
-      for (let offset = 0; offset < count; offset += LIBRARY_TRACK_PAGE_SIZE) {
-        const page = await api.tracks({
-          limit: LIBRARY_TRACK_PAGE_SIZE,
-          offset,
-          orderBy: 'date_added_desc',
-        })
+      let afterDateAdded: string | undefined
+      let afterId: number | undefined
+      let useOffsetFallback = false
+      while (rawDbTracks.length < count) {
+        const opts: ListTracksOpts = useOffsetFallback
+          ? {
+              limit: LIBRARY_TRACK_PAGE_SIZE,
+              offset: rawDbTracks.length,
+              orderBy: 'date_added_desc',
+            }
+          : afterDateAdded !== undefined
+            ? {
+                limit: LIBRARY_TRACK_PAGE_SIZE,
+                orderBy: 'date_added_desc',
+                afterDateAdded,
+                afterId,
+              }
+            : {
+                limit: LIBRARY_TRACK_PAGE_SIZE,
+                orderBy: 'date_added_desc',
+              }
+        const page = await api.tracks(opts)
+        if (page.length === 0) break
         rawDbTracks.push(...page)
         if (page.length < LIBRARY_TRACK_PAGE_SIZE) break
+        const last = page[page.length - 1]
+        const nextDateAdded = typeof last?.date_added === 'string' && last.date_added.length > 0
+          ? last.date_added
+          : undefined
+        const nextId = Number.isInteger(last?.id) && last.id > 0 ? last.id : undefined
+        if (
+          nextDateAdded !== undefined &&
+          nextId !== undefined &&
+          (nextDateAdded !== afterDateAdded || nextId !== afterId)
+        ) {
+          afterDateAdded = nextDateAdded
+          afterId = nextId
+        } else {
+          useOffsetFallback = true
+        }
       }
 
       // Drop rows whose disk deletion is still in flight so a reload triggered
@@ -296,7 +336,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         .filter(([albumId]) => albumId.startsWith(`${UNRESOLVED_ALBUM_PREFIX}-`))
         .map(([albumId, tracksInAlbum]) => {
           const sorted = [...tracksInAlbum].sort(compareTrackNumberAsc)
-          return buildUnresolvedAlbum(albumId, sorted)
+          const synthetic = buildUnresolvedAlbum(albumId, sorted)
+          albumsById.set(albumId, synthetic)
+          return synthetic
         })
 
       const albumOrderForSongs = [...tracksByAlbumId.entries()]
@@ -326,10 +368,23 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         }),
         ...syntheticAlbums,
       ]
+      const albumOrderIndex = new Map<string, number>()
+      for (let i = 0; i < albums.length; i++) {
+        albumOrderIndex.set(albums[i].id, i)
+      }
       const artists = dbArtists.map(ar => {
         const artistTracks = tracksByArtistId.get(ar.id) ?? []
-        const albumIdsForArtist = new Set(artistTracks.map(t => t.albumId))
-        const artistAlbums = albums.filter(a => albumIdsForArtist.has(a.id))
+        const seenAlbumIds = new Set<string>()
+        const artistAlbums: Album[] = []
+        for (const track of artistTracks) {
+          if (seenAlbumIds.has(track.albumId)) continue
+          seenAlbumIds.add(track.albumId)
+          const album = albumsById.get(track.albumId)
+          if (album) artistAlbums.push(album)
+        }
+        if (artistAlbums.length > 1) {
+          artistAlbums.sort((a, b) => (albumOrderIndex.get(a.id) ?? 0) - (albumOrderIndex.get(b.id) ?? 0))
+        }
         return dbToUiArtist(ar, artistAlbums)
       })
 
@@ -344,6 +399,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       set({
         tracks: orderedTracks,
         albums,
+        albumsById,
         artists,
         genres: dbGenres.map(g => ({ id: `g${g.id}`, name: g.name })),
         playlists,
@@ -434,15 +490,333 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 }))
 
+interface TrackDeltaPatch {
+  plays?: number
+  loved?: boolean
+}
+
+function patchTrackFields(track: Track, patch: TrackDeltaPatch): Track {
+  const playsChanged = patch.plays !== undefined && track.plays !== patch.plays
+  const lovedChanged = patch.loved !== undefined && track.loved !== patch.loved
+  if (!playsChanged && !lovedChanged) return track
+  return {
+    ...track,
+    ...(playsChanged ? { plays: patch.plays! } : {}),
+    ...(lovedChanged ? { loved: patch.loved! } : {}),
+  }
+}
+
+function patchPlaybackAndQueueTrack(trackId: number, patch: TrackDeltaPatch): void {
+  const playbackTrack = usePlaybackStore.getState().currentTrack
+  if (playbackTrack?.dbId === trackId) {
+    const nextCurrent = patchTrackFields(playbackTrack, patch)
+    if (nextCurrent !== playbackTrack) {
+      usePlaybackStore.setState({ currentTrack: nextCurrent })
+    }
+  }
+
+  const queueState = useQueueStore.getState()
+  let qTracksChanged = false
+  let nextQTracks = queueState.tracks
+  for (let i = 0; i < queueState.tracks.length; i++) {
+    if (queueState.tracks[i].dbId === trackId) {
+      const patched = patchTrackFields(queueState.tracks[i], patch)
+      if (patched !== queueState.tracks[i]) {
+        if (!qTracksChanged) {
+          qTracksChanged = true
+          nextQTracks = queueState.tracks.slice()
+        }
+        nextQTracks[i] = patched
+      }
+    }
+  }
+
+  let qHistoryChanged = false
+  let nextQHistory = queueState.history
+  for (let i = 0; i < queueState.history.length; i++) {
+    if (queueState.history[i].dbId === trackId) {
+      const patched = patchTrackFields(queueState.history[i], patch)
+      if (patched !== queueState.history[i]) {
+        if (!qHistoryChanged) {
+          qHistoryChanged = true
+          nextQHistory = queueState.history.slice()
+        }
+        nextQHistory[i] = patched
+      }
+    }
+  }
+
+  if (qTracksChanged || qHistoryChanged) {
+    useQueueStore.setState({
+      ...(qTracksChanged ? { tracks: nextQTracks } : {}),
+      ...(qHistoryChanged ? { history: nextQHistory } : {}),
+    })
+  }
+}
+
+function applyTrackDeltaPatch(trackId: number, patch: TrackDeltaPatch): boolean {
+  const state = useLibraryStore.getState()
+  const trackIndex = state.tracks.findIndex(t => t.dbId === trackId)
+  if (trackIndex < 0) return false
+
+  const existingTrack = state.tracks[trackIndex]
+  const updatedTrack = patchTrackFields(existingTrack, patch)
+  const tracksChanged = updatedTrack !== existingTrack
+
+  let nextAlbums = state.albums
+  let nextAlbumsById = state.albumsById
+  let albumsChanged = false
+  const updatedAlbumIds = new Map<string, Album>()
+
+  const patchAlbumTracks = (album: Album): Album => {
+    const idx = album.tracks.findIndex(t => t.dbId === trackId)
+    if (idx < 0) return album
+    const prevTrack = album.tracks[idx]
+    const nextTrack = patchTrackFields(prevTrack, patch)
+    if (nextTrack === prevTrack) return album
+    const nextTracks = album.tracks.slice()
+    nextTracks[idx] = nextTrack
+    return { ...album, tracks: nextTracks }
+  }
+
+  const ownerAlbum = state.albumsById.get(existingTrack.albumId)
+  if (ownerAlbum) {
+    const patchedAlbum = patchAlbumTracks(ownerAlbum)
+    if (patchedAlbum !== ownerAlbum) {
+      albumsChanged = true
+      updatedAlbumIds.set(patchedAlbum.id, patchedAlbum)
+      nextAlbumsById = new Map(state.albumsById)
+      nextAlbumsById.set(patchedAlbum.id, patchedAlbum)
+      nextAlbums = state.albums.map(album => (album.id === patchedAlbum.id ? patchedAlbum : album))
+    }
+  } else {
+    for (let i = 0; i < state.albums.length; i++) {
+      const album = state.albums[i]
+      const patchedAlbum = patchAlbumTracks(album)
+      if (patchedAlbum !== album) {
+        if (!albumsChanged) {
+          albumsChanged = true
+          nextAlbums = state.albums.slice()
+          nextAlbumsById = new Map(state.albumsById)
+        }
+        nextAlbums[i] = patchedAlbum
+        nextAlbumsById.set(patchedAlbum.id, patchedAlbum)
+        updatedAlbumIds.set(patchedAlbum.id, patchedAlbum)
+      }
+    }
+  }
+
+  let nextArtists = state.artists
+  let artistsChanged = false
+  if (updatedAlbumIds.size > 0) {
+    for (let i = 0; i < state.artists.length; i++) {
+      const artist = state.artists[i]
+      let artistAlbumsChanged = false
+      let nextArtistAlbums = artist.albums
+      for (let j = 0; j < artist.albums.length; j++) {
+        const replacement = updatedAlbumIds.get(artist.albums[j].id)
+        if (replacement && replacement !== artist.albums[j]) {
+          if (!artistAlbumsChanged) {
+            artistAlbumsChanged = true
+            nextArtistAlbums = artist.albums.slice()
+          }
+          nextArtistAlbums[j] = replacement
+        }
+      }
+      if (artistAlbumsChanged) {
+        if (!artistsChanged) {
+          artistsChanged = true
+          nextArtists = state.artists.slice()
+        }
+        nextArtists[i] = { ...artist, albums: nextArtistAlbums }
+      }
+    }
+  }
+
+  let nextPlaylists = state.playlists
+  let playlistsChanged = false
+  for (let i = 0; i < state.playlists.length; i++) {
+    const playlist = state.playlists[i]
+    let pTracksChanged = false
+    let nextPTracks = playlist.tracks
+    for (let j = 0; j < playlist.tracks.length; j++) {
+      if (playlist.tracks[j].dbId === trackId) {
+        const patched = patchTrackFields(playlist.tracks[j], patch)
+        if (patched !== playlist.tracks[j]) {
+          if (!pTracksChanged) {
+            pTracksChanged = true
+            nextPTracks = playlist.tracks.slice()
+          }
+          nextPTracks[j] = patched
+        }
+      }
+    }
+    if (pTracksChanged) {
+      if (!playlistsChanged) {
+        playlistsChanged = true
+        nextPlaylists = state.playlists.slice()
+      }
+      nextPlaylists[i] = { ...playlist, tracks: nextPTracks }
+    }
+  }
+
+  if (tracksChanged || albumsChanged || artistsChanged || playlistsChanged) {
+    const update: Partial<LibraryState> = {}
+    if (tracksChanged) {
+      const nextTracks = state.tracks.slice()
+      nextTracks[trackIndex] = updatedTrack
+      update.tracks = nextTracks
+    }
+    if (albumsChanged) {
+      update.albums = nextAlbums
+      update.albumsById = nextAlbumsById
+    }
+    if (artistsChanged) update.artists = nextArtists
+    if (playlistsChanged) update.playlists = nextPlaylists
+    useLibraryStore.setState(update)
+  }
+
+  patchPlaybackAndQueueTrack(trackId, patch)
+  return true
+}
+
+function applyAlbumFavoriteDelta(albumDbId: number, isFavorite: boolean): boolean {
+  const state = useLibraryStore.getState()
+  const albumKey = `a${albumDbId}`
+  const existingFromMap = state.albumsById.get(albumKey)
+  const albumIndex = state.albums.findIndex(album => album.id === albumKey)
+  const existing = existingFromMap ?? (albumIndex >= 0 ? state.albums[albumIndex] : undefined)
+  if (!existing) return false
+
+  const updatedAlbum = existing.favorite === isFavorite ? existing : { ...existing, favorite: isFavorite }
+  const mapNeedsUpdate = existingFromMap !== updatedAlbum
+  const listNeedsUpdate = albumIndex >= 0 && state.albums[albumIndex] !== updatedAlbum
+
+  let nextArtists = state.artists
+  let artistsChanged = false
+  for (let i = 0; i < state.artists.length; i++) {
+    const artist = state.artists[i]
+    let artistAlbumsChanged = false
+    let nextArtistAlbums = artist.albums
+    for (let j = 0; j < artist.albums.length; j++) {
+      if (artist.albums[j].id === albumKey && artist.albums[j] !== updatedAlbum) {
+        if (!artistAlbumsChanged) {
+          artistAlbumsChanged = true
+          nextArtistAlbums = artist.albums.slice()
+        }
+        nextArtistAlbums[j] = updatedAlbum
+      }
+    }
+    if (artistAlbumsChanged) {
+      if (!artistsChanged) {
+        artistsChanged = true
+        nextArtists = state.artists.slice()
+      }
+      nextArtists[i] = { ...artist, albums: nextArtistAlbums }
+    }
+  }
+
+  if (mapNeedsUpdate || listNeedsUpdate || artistsChanged) {
+    const update: Partial<LibraryState> = {}
+    if (mapNeedsUpdate) {
+      const nextAlbumsById = new Map(state.albumsById)
+      nextAlbumsById.set(albumKey, updatedAlbum)
+      update.albumsById = nextAlbumsById
+    }
+    if (listNeedsUpdate) {
+      const nextAlbums = state.albums.slice()
+      nextAlbums[albumIndex] = updatedAlbum
+      update.albums = nextAlbums
+    }
+    if (artistsChanged) update.artists = nextArtists
+    useLibraryStore.setState(update)
+  }
+
+  return true
+}
+
+function applyArtistFavoriteDelta(artistDbId: number, isFavorite: boolean): boolean {
+  const state = useLibraryStore.getState()
+  const artistKey = `ar${artistDbId}`
+  const artistIndex = state.artists.findIndex(ar => ar.dbId === artistDbId || ar.id === artistKey)
+  if (artistIndex < 0) return false
+  const existing = state.artists[artistIndex]
+  if (existing.favorite === isFavorite) return true
+  const nextArtists = state.artists.slice()
+  nextArtists[artistIndex] = { ...existing, favorite: isFavorite }
+  useLibraryStore.setState({ artists: nextArtists })
+  return true
+}
+
+/**
+ * Applies a typed `library:changed` delta in-place across tracks, albums,
+ * albumsById, artists, playlists, playback, and queue state. Returns `true`
+ * when handled without needing a full catalog reload; returns `false` for
+ * structural/unknown reasons, missing IDs, or when a full refresh is already
+ * in flight so the caller falls back to the debounced `refresh()`.
+ */
+export function applyLibraryChangedDelta(event: LibraryChangedEvent | undefined): boolean {
+  if (!event || typeof event !== 'object' || libraryRefreshPromise !== null) return false
+  const raw = event as Record<string, unknown>
+  switch (raw.reason) {
+    case 'track:play': {
+      const trackId = raw.trackId
+      const playCount = raw.playCount
+      const lastPlayedDate = raw.lastPlayedDate
+      if (
+        typeof trackId !== 'number' || !Number.isInteger(trackId) || trackId <= 0 ||
+        typeof playCount !== 'number' || !Number.isFinite(playCount) || playCount < 0 ||
+        (lastPlayedDate !== null && lastPlayedDate !== undefined && typeof lastPlayedDate !== 'string')
+      ) {
+        return false
+      }
+      return applyTrackDeltaPatch(trackId, { plays: playCount })
+    }
+    case 'track:favorite': {
+      const trackId = raw.trackId
+      const isFavorite = raw.isFavorite
+      if (
+        typeof trackId !== 'number' || !Number.isInteger(trackId) || trackId <= 0 ||
+        typeof isFavorite !== 'boolean'
+      ) {
+        return false
+      }
+      return applyTrackDeltaPatch(trackId, { loved: isFavorite })
+    }
+    case 'album:favorite': {
+      const albumId = raw.albumId
+      const isFavorite = raw.isFavorite
+      if (
+        typeof albumId !== 'number' || !Number.isInteger(albumId) || albumId <= 0 ||
+        typeof isFavorite !== 'boolean'
+      ) {
+        return false
+      }
+      return applyAlbumFavoriteDelta(albumId, isFavorite)
+    }
+    case 'artist:favorite': {
+      const artistId = raw.artistId
+      const isFavorite = raw.isFavorite
+      if (
+        typeof artistId !== 'number' || !Number.isInteger(artistId) || artistId <= 0 ||
+        typeof isFavorite !== 'boolean'
+      ) {
+        return false
+      }
+      return applyArtistFavoriteDelta(artistId, isFavorite)
+    }
+    default:
+      return false
+  }
+}
+
 // Mutations that don't fit cleanly inside the store creator (they need access
 // to window.api but no shared state changes beyond a refresh).
 export async function toggleArtistFavorite(artistDbId: number, favorite: boolean): Promise<void> {
   await window.api.artists.setFavorite(artistDbId, favorite)
-  // The library:changed broadcast already debounces a refresh, but flip the
-  // local flag immediately so the UI feels instant.
-  useLibraryStore.setState(state => ({
-    artists: state.artists.map(ar => (ar.dbId === artistDbId ? { ...ar, favorite } : ar)),
-  }))
+  // Main emits an `artist:favorite` delta, but flip the local flag immediately
+  // so the UI responds without waiting for the round-trip event.
+  applyArtistFavoriteDelta(artistDbId, favorite)
 }
 
 function applyLocalArtistArtwork(artistDbId: number, artworkPath: string, sourceType: 'album' | 'custom'): void {
@@ -484,13 +858,8 @@ export async function toggleAlbumFavorite(albumUiIdOrDbId: string | number, favo
     throw new Error('Cannot set favorite for non-persisted album')
   }
 
-  const albumId = `a${albumDbId}`
   const applyLocalFavorite = (nextFavorite: boolean) => {
-    useLibraryStore.setState(state => ({
-      albums: state.albums.map(album =>
-        album.id === albumId ? { ...album, favorite: nextFavorite } : album,
-      ),
-    }))
+    applyAlbumFavoriteDelta(albumDbId, nextFavorite)
   }
 
   applyLocalFavorite(favorite)
@@ -504,21 +873,9 @@ export async function toggleAlbumFavorite(albumUiIdOrDbId: string | number, favo
 
 export async function toggleTrackFavorite(trackDbId: number, favorite: boolean): Promise<void> {
   const applyLocalFavorite = (nextFavorite: boolean) => {
-    const withFavorite = (track: Track) =>
-      track.dbId === trackDbId ? { ...track, loved: nextFavorite } : track
-
-    useLibraryStore.setState(state => ({ tracks: state.tracks.map(withFavorite) }))
-
-    usePlaybackStore.setState(state => {
-      const currentTrack = state.currentTrack
-      if (currentTrack?.dbId !== trackDbId) return {}
-      return { currentTrack: { ...currentTrack, loved: nextFavorite } }
-    })
-
-    useQueueStore.setState(state => ({
-      tracks: state.tracks.map(withFavorite),
-      history: state.history.map(withFavorite),
-    }))
+    if (!applyTrackDeltaPatch(trackDbId, { loved: nextFavorite })) {
+      patchPlaybackAndQueueTrack(trackDbId, { loved: nextFavorite })
+    }
   }
 
   applyLocalFavorite(favorite)
@@ -815,7 +1172,7 @@ export async function trashTracksWithAnimation(trackDbIds: number[]): Promise<vo
 
 let libraryListenerCleanups: Array<() => void> | null = null
 
-function initializeLibraryListeners(): void {
+export function initializeLibraryListeners(): void {
   if (typeof window === 'undefined' || !window.api?.library) return
   if (libraryListenerCleanups) {
     for (const off of libraryListenerCleanups) off()
@@ -840,7 +1197,10 @@ function initializeLibraryListeners(): void {
     scheduleRefresh()
     void refreshMetadataCompletionPrompt(payload.folderId)
   })
-  const offChanged = window.api.library.onLibraryChanged(scheduleRefresh)
+  const offChanged = window.api.library.onLibraryChanged(event => {
+    if (applyLibraryChangedDelta(event)) return
+    scheduleRefresh()
+  })
   libraryListenerCleanups = [
     offProgress,
     offComplete,
@@ -880,14 +1240,41 @@ export function useVisibleTracks(): Track[] {
 export function useVisibleAlbums(): Album[] {
   return useLibraryStore(s => s.albums)
 }
+interface VisibleArtistsCacheEntry {
+  artistsRef: Artist[]
+  albumsRef: Album[]
+  source: ArtistCreditSource
+  list: Artist[]
+  byId: Map<string, Artist>
+}
+
+let visibleArtistsCache: VisibleArtistsCacheEntry | null = null
+
+function getVisibleArtistsEntry(
+  artists: Artist[],
+  albums: Album[],
+  source: ArtistCreditSource,
+): VisibleArtistsCacheEntry {
+  if (
+    visibleArtistsCache &&
+    visibleArtistsCache.artistsRef === artists &&
+    visibleArtistsCache.albumsRef === albums &&
+    visibleArtistsCache.source === source
+  ) {
+    return visibleArtistsCache
+  }
+  const list = buildDisplayedArtists(artists, albums, source)
+  const byId = new Map<string, Artist>()
+  for (const artist of list) byId.set(artist.id, artist)
+  visibleArtistsCache = { artistsRef: artists, albumsRef: albums, source, list, byId }
+  return visibleArtistsCache
+}
+
 export function useVisibleArtists(): Artist[] {
   const artists = useLibraryStore(s => s.artists)
   const albums = useLibraryStore(s => s.albums)
   const source = useTweakStore(s => s.tweak.artistCreditSource)
-  return useMemo(
-    () => buildDisplayedArtists(artists, albums, source),
-    [albums, artists, source],
-  )
+  return getVisibleArtistsEntry(artists, albums, source).list
 }
 
 export const useDeletingTrackIds = (): Set<number> => useLibraryStore(s => s.deletingTrackIds)
@@ -942,13 +1329,13 @@ export function useMetadataCompletionPrompt(): LibraryState['metadataCompletionP
 }
 
 export function useAlbumByUiId(uiId: string | undefined): Album | undefined {
-  return useLibraryStore(s => (uiId ? s.albums.find(a => a.id === uiId) : undefined))
+  return useLibraryStore(s => (uiId ? s.albumsById.get(uiId) : undefined))
 }
 
 export function useArtistByUiId(uiId: string | undefined): Artist | undefined {
-  const artists = useVisibleArtists()
-  return useMemo(
-    () => (uiId ? artists.find(artist => artist.id === uiId) : undefined),
-    [artists, uiId],
-  )
+  const artists = useLibraryStore(s => s.artists)
+  const albums = useLibraryStore(s => s.albums)
+  const source = useTweakStore(s => s.tweak.artistCreditSource)
+  if (!uiId) return undefined
+  return getVisibleArtistsEntry(artists, albums, source).byId.get(uiId)
 }

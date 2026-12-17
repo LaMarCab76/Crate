@@ -2,12 +2,15 @@ import type { Database as BetterSqliteDatabase, Statement } from 'better-sqlite3
 import type { DbTrack, DbTrackInsert } from '@shared/types/db'
 import { dbTrackSelectColumns } from './trackColumns.ts'
 
-const ALL_COLUMNS = dbTrackSelectColumns()
+const FULL_COLUMNS = dbTrackSelectColumns(undefined, { includeArtworkData: true })
+const LIST_COLUMNS = dbTrackSelectColumns()
 
 export interface ListOpts {
   limit?: number
   offset?: number
   orderBy?: 'date_added_desc' | 'date_added_asc' | 'title' | 'artist' | 'play_count_desc'
+  afterDateAdded?: string
+  afterId?: number
 }
 
 export class TrackRepo {
@@ -18,6 +21,7 @@ export class TrackRepo {
   private stmtDeleteByPath: Statement
   private stmtDeleteById: Statement
   private stmtDeleteByFolder: Statement
+  private stmtCount: Statement
   private stmtCountByFolder: Statement
   private stmtUpdatePlays: Statement
   private stmtSetFavorite: Statement
@@ -26,20 +30,23 @@ export class TrackRepo {
   private stmtMoveAndUpdateMetadata: Statement
   private stmtUpdatePath: Statement
   private stmtInsert: Statement
+  private txDeleteByIds: (batch: number[]) => void
+  private txInsertBatch: (batch: DbTrackInsert[]) => number[]
   private listStmtCache = new Map<string, Statement>()
 
   constructor(db: BetterSqliteDatabase) {
     this.db = db
-    this.stmtById = db.prepare<[number], DbTrack>(`SELECT ${ALL_COLUMNS} FROM tracks WHERE id = ?`)
-    this.stmtByPath = db.prepare<[string], DbTrack>(`SELECT ${ALL_COLUMNS} FROM tracks WHERE path = ?`)
+    this.stmtById = db.prepare<[number], DbTrack>(`SELECT ${FULL_COLUMNS} FROM tracks WHERE id = ?`)
+    this.stmtByPath = db.prepare<[string], DbTrack>(`SELECT ${FULL_COLUMNS} FROM tracks WHERE path = ?`)
     this.stmtByFolder = db.prepare<[number], DbTrack>(`
-      SELECT ${ALL_COLUMNS} FROM tracks
+      SELECT ${LIST_COLUMNS} FROM tracks
       WHERE folder_id = ?
       ORDER BY path COLLATE NOCASE ASC
     `)
     this.stmtDeleteByPath = db.prepare(`DELETE FROM tracks WHERE path = ?`)
     this.stmtDeleteById = db.prepare(`DELETE FROM tracks WHERE id = ?`)
     this.stmtDeleteByFolder = db.prepare(`DELETE FROM tracks WHERE folder_id = ?`)
+    this.stmtCount = db.prepare<unknown[], { c: number }>(`SELECT COUNT(*) as c FROM tracks`)
     this.stmtCountByFolder = db.prepare<[number], { c: number }>(`SELECT COUNT(*) as c FROM tracks WHERE folder_id = ?`)
     this.stmtUpdatePlays = db.prepare(`
       UPDATE tracks
@@ -52,7 +59,7 @@ export class TrackRepo {
     this.stmtByFolderWithAlbum = db.prepare<
       [number], DbTrack
     >(`
-      SELECT ${ALL_COLUMNS} FROM tracks
+      SELECT ${LIST_COLUMNS} FROM tracks
       WHERE folder_id = ? AND album_id IS NOT NULL
       ORDER BY date_added DESC
     `)
@@ -162,6 +169,17 @@ export class TrackRepo {
         @provider, @drive_id, @item_id, @etag, @remote_path, @quickxor_hash
       )
     `)
+    this.txDeleteByIds = db.transaction((batch: number[]) => {
+      for (const id of batch) this.stmtDeleteById.run(id)
+    })
+    this.txInsertBatch = db.transaction((batch: DbTrackInsert[]) => {
+      const ids: number[] = []
+      for (const t of batch) {
+        const id = this.insert(t)
+        if (id !== 0) ids.push(id)
+      }
+      return ids
+    })
   }
 
   getById(id: number): DbTrack | undefined {
@@ -187,10 +205,7 @@ export class TrackRepo {
   deleteByIds(ids: number[]): void {
     const uniqueIds = [...new Set(ids.filter(id => Number.isInteger(id) && id > 0))]
     if (uniqueIds.length === 0) return
-    const tx = this.db.transaction((batch: number[]) => {
-      for (const id of batch) this.stmtDeleteById.run(id)
-    })
-    tx(uniqueIds)
+    this.txDeleteByIds(uniqueIds)
   }
 
   deleteByFolder(folderId: number): void {
@@ -388,15 +403,8 @@ export class TrackRepo {
   }
 
   insertBatch(tracks: DbTrackInsert[]): number[] {
-    const ids: number[] = []
-    const tx = this.db.transaction((batch: DbTrackInsert[]) => {
-      for (const t of batch) {
-        const id = this.insert(t)
-        if (id !== 0) ids.push(id)
-      }
-    })
-    tx(tracks)
-    return ids
+    if (tracks.length === 0) return []
+    return this.txInsertBatch(tracks)
   }
 
   getAll(opts: ListOpts = {}): DbTrack[] {
@@ -406,6 +414,44 @@ export class TrackRepo {
     // upper bound") so it behaves like the unlimited library view.
     const limit = Number.isInteger(opts.limit) && (opts.limit as number) > 0 ? (opts.limit as number) : -1
     const offset = Number.isInteger(opts.offset) && (opts.offset as number) > 0 ? (opts.offset as number) : 0
+
+    const afterDateAdded =
+      typeof opts.afterDateAdded === 'string' && opts.afterDateAdded.length > 0
+        ? opts.afterDateAdded
+        : undefined
+    const afterId =
+      Number.isInteger(opts.afterId) && (opts.afterId as number) > 0
+        ? (opts.afterId as number)
+        : undefined
+
+    if (afterDateAdded !== undefined && (orderBy === 'date_added_desc' || orderBy === 'date_added_asc')) {
+      const isAsc = orderBy === 'date_added_asc'
+      const cmp = isAsc ? '>' : '<'
+      const orderClause = isAsc ? 'date_added ASC, id ASC' : 'date_added DESC, id DESC'
+
+      if (afterId !== undefined) {
+        const cacheKey = `keyset:${orderBy}:id`
+        let stmt = this.listStmtCache.get(cacheKey)
+        if (!stmt) {
+          stmt = this.db.prepare(
+            `SELECT ${LIST_COLUMNS} FROM tracks WHERE (date_added, id) ${cmp} (?, ?) ORDER BY ${orderClause} LIMIT ?`,
+          )
+          this.listStmtCache.set(cacheKey, stmt)
+        }
+        return stmt.all(afterDateAdded, afterId, limit) as DbTrack[]
+      }
+
+      const cacheKey = `keyset:${orderBy}`
+      let stmt = this.listStmtCache.get(cacheKey)
+      if (!stmt) {
+        stmt = this.db.prepare(
+          `SELECT ${LIST_COLUMNS} FROM tracks WHERE date_added ${cmp} ? ORDER BY ${orderClause} LIMIT ?`,
+        )
+        this.listStmtCache.set(cacheKey, stmt)
+      }
+      return stmt.all(afterDateAdded, limit) as DbTrack[]
+    }
+
     const orderClause = (() => {
       switch (orderBy) {
         case 'date_added_asc':   return 'date_added ASC, id ASC'
@@ -422,13 +468,13 @@ export class TrackRepo {
     // into the SQL string.
     let stmt = this.listStmtCache.get(orderClause)
     if (!stmt) {
-      stmt = this.db.prepare(`SELECT ${ALL_COLUMNS} FROM tracks ORDER BY ${orderClause} LIMIT ? OFFSET ?`)
+      stmt = this.db.prepare(`SELECT ${LIST_COLUMNS} FROM tracks ORDER BY ${orderClause} LIMIT ? OFFSET ?`)
       this.listStmtCache.set(orderClause, stmt)
     }
     return stmt.all(limit, offset) as DbTrack[]
   }
 
   count(): number {
-    return (this.db.prepare(`SELECT COUNT(*) as c FROM tracks`).get() as { c: number }).c
+    return (this.stmtCount.get() as { c: number }).c
   }
 }

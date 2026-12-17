@@ -23,6 +23,7 @@ for (const fixture of FIXTURE_NAMES) {
 
   test(`waveform of ${fixture} matches BASS`, { skip: !haveEngine && 'crate-audio is not built' }, async () => {
     const result = await decodeWaveformAnalysis(join(FIXTURES, fixture), 1200)
+    assert.ok(result.peaks instanceof Float32Array, 'waveform peaks should be a Float32Array')
     assert.equal(result.peaks.length, golden.waveform.peaks.length)
     let worst = 0
     for (let i = 0; i < result.peaks.length; i++) worst = Math.max(worst, Math.abs(result.peaks[i] - golden.waveform.peaks[i]))
@@ -33,6 +34,7 @@ for (const fixture of FIXTURE_NAMES) {
 
   test(`table bars of ${fixture} match BASS`, { skip: !haveEngine && 'crate-audio is not built' }, async () => {
     const result = await decodeTableBarsAnalysis(join(FIXTURES, fixture))
+    assert.ok(result.values instanceof Float32Array, 'decoded table bars should be a Float32Array')
     assert.equal(result.frames, golden.tableBars.frames)
     assert.ok(Math.abs(result.durationSec - golden.tableBars.durationSec) < 1e-9)
     // Frames whose 2048-sample window runs past the end are windowed over the

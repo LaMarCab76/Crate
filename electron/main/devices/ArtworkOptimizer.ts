@@ -1,7 +1,20 @@
 import { nativeImage } from 'electron'
-import { ByteVector, File, Picture, PictureType, type IPicture } from 'node-taglib-sharp'
+import { createRequire } from 'node:module'
+import type { IPicture } from 'node-taglib-sharp'
 import { clampDeviceArtworkEdge } from '@shared/constants/device-sync'
+import { parseImageHeaderDimensions, resolveImageDimensions } from './artworkImageDimensions'
 import { resizedArtworkOutcome } from './artworkOptimizationGuards'
+
+type TagLibModule = typeof import('node-taglib-sharp')
+
+let taglibModule: TagLibModule | null = null
+
+function getTagLib(): TagLibModule {
+  if (!taglibModule) {
+    taglibModule = createRequire(import.meta.url)('node-taglib-sharp') as TagLibModule
+  }
+  return taglibModule
+}
 
 const JPEG_QUALITY = 85
 
@@ -77,6 +90,11 @@ function resizePicture(
   const format = detectArtworkFormat(picture, original)
   if (!format) return { picture, optimized: false, bytesSaved: 0 }
 
+  const headerSize = parseImageHeaderDimensions(original)
+  if (headerSize && headerSize.width <= maxEdge && headerSize.height <= maxEdge) {
+    return { picture, optimized: false, bytesSaved: 0 }
+  }
+
   const image = nativeImage.createFromBuffer(original)
   if (image.isEmpty()) return { picture, optimized: false, bytesSaved: 0 }
 
@@ -91,6 +109,7 @@ function resizePicture(
   const resized = image.resize({ width, height, quality: 'best' })
   const encoded = encodeResizedArtwork(resized, format)
 
+  const { ByteVector, Picture, PictureType } = getTagLib()
   const next = Picture.fromFullData(
     ByteVector.fromByteArray(encoded.data),
     picture.type ?? PictureType.FrontCover,
@@ -108,6 +127,7 @@ function resizePicture(
 
 export function optimizeEmbeddedArtwork(filePath: string, maxEdge: number): EmbeddedArtworkOptimizationResult {
   const effectiveMaxEdge = clampDeviceArtworkEdge(maxEdge)
+  const { File } = getTagLib()
   const file = File.createFromPath(filePath)
   try {
     if (file.isPossiblyCorrupt) {
@@ -165,6 +185,7 @@ export interface EmbeddedArtworkProbe {
 // gate on file.isWritable (analysis must report oversized art on read-only files
 // too). Throws on a possibly-corrupt file so the caller can count it as an error.
 export function probeEmbeddedArtwork(filePath: string): EmbeddedArtworkProbe {
+  const { File } = getTagLib()
   const file = File.createFromPath(filePath)
   try {
     if (file.isPossiblyCorrupt) {
@@ -183,12 +204,15 @@ export function probeEmbeddedArtwork(filePath: string): EmbeddedArtworkProbe {
         pictures.push({ format: null, width: null, height: null })
         continue
       }
-      const image = nativeImage.createFromBuffer(data)
-      if (image.isEmpty()) {
+      const size = resolveImageDimensions(data, () => {
+        const image = nativeImage.createFromBuffer(data)
+        if (image.isEmpty()) return null
+        return image.getSize()
+      })
+      if (!size) {
         pictures.push({ format, width: null, height: null })
         continue
       }
-      const size = image.getSize()
       pictures.push({ format, width: size.width, height: size.height })
     }
 

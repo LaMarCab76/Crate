@@ -1,9 +1,12 @@
 import chokidar, { type FSWatcher } from 'chokidar'
 import { getRepos } from '../db/repositories'
-import { getLibraryReconciler } from './LibraryReconciler'
+import { getLibraryReconciler, type WatchPathChange } from './LibraryReconciler'
 import { isAudioPath } from './ImportService'
+import { shouldIgnoreWatchPath } from './folderWatcherFilter'
 import { scheduleMirrorForBackupDestination, scheduleMirrorsForSource } from '../library-mirror/runtime'
 import { isLibraryLocationMigrationLocked } from '../library-migration/locationLocks'
+
+export { shouldIgnoreWatchPath }
 
 export class FolderWatcher {
   private watchers = new Map<number, FSWatcher>()
@@ -24,22 +27,28 @@ export class FolderWatcher {
     const watcher = chokidar.watch(folderPath, {
       ignoreInitial: true,
       persistent: true,
+      followSymlinks: false,
       depth: 99,
+      ignored: (watchPath, stats) => shouldIgnoreWatchPath(folderPath, watchPath, stats),
       awaitWriteFinish: { stabilityThreshold: 1000, pollInterval: 200 },
     })
 
-    watcher.on('add', path => {
-      this.scheduleChange(folderId, isAudioPath(path))
+    const onAudioFileEvent = (path: string): void => {
+      if (shouldIgnoreWatchPath(folderPath, path)) return
+      if (!isAudioPath(path)) return
+      this.scheduleChange(folderId, { kind: 'file', path })
+    }
+
+    watcher.on('add', onAudioFileEvent)
+    watcher.on('change', onAudioFileEvent)
+    watcher.on('unlink', onAudioFileEvent)
+    watcher.on('addDir', path => {
+      if (shouldIgnoreWatchPath(folderPath, path)) return
+      this.scheduleChange(folderId, { kind: 'dir', path })
     })
-    watcher.on('change', path => {
-      this.scheduleChange(folderId, isAudioPath(path))
-    })
-    watcher.on('unlink', path => {
-      this.scheduleChange(folderId, isAudioPath(path))
-    })
-    watcher.on('addDir', () => this.scheduleChange(folderId, false))
-    watcher.on('unlinkDir', () => {
-      this.scheduleChange(folderId, true)
+    watcher.on('unlinkDir', path => {
+      if (shouldIgnoreWatchPath(folderPath, path)) return
+      this.scheduleChange(folderId, { kind: 'dir', path })
     })
     watcher.on('error', err => {
       console.warn(`[watcher] folder ${folderId} error:`, err)
@@ -60,16 +69,12 @@ export class FolderWatcher {
     for (const id of [...this.watchers.keys()]) this.stop(id)
   }
 
-  private scheduleScan(folderId: number): void {
-    getLibraryReconciler().scheduleFolderScan(folderId, 'watch')
-  }
-
-  private scheduleChange(folderId: number, mayAffectCatalog: boolean): void {
+  private scheduleChange(folderId: number, change: WatchPathChange): void {
     if (isLibraryLocationMigrationLocked(folderId)) return
     const folder = getRepos().folders.getById(folderId)
     if (!folder || folder.provider !== 'local') return
     if (folder.role === 'library') {
-      if (mayAffectCatalog) this.scheduleScan(folderId)
+      getLibraryReconciler().schedulePathChanges(folderId, change, 'watch')
       scheduleMirrorsForSource(folderId, 'source_change')
       return
     }

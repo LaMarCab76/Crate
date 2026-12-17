@@ -208,7 +208,6 @@ function assertApplySelection(value: unknown): DeviceSyncApplySelection | undefi
 }
 
 export function registerDevicesChannel(): void {
-  const service = getDeviceSyncService()
   const ensureLocalAccess = async (
     event: Electron.IpcMainInvokeEvent,
     requirements: Array<{ rootPath: string; mode: 'read' | 'write' }>,
@@ -224,80 +223,83 @@ export function registerDevicesChannel(): void {
     }
   }
 
-  ipcMain.handle('devices:detectCandidates', () => service.detectCandidates())
-  ipcMain.handle('devices:volumes', () => service.volumeSnapshot())
+  ipcMain.handle('devices:detectCandidates', () => getDeviceSyncService().detectCandidates())
+  ipcMain.handle('devices:volumes', () => getDeviceSyncService().volumeSnapshot())
   ipcMain.handle('devices:volumes:ignore', (_, token: unknown) =>
-    service.ignoreVolume(assertNonEmptyString(token, 'volume authorization')),
+    getDeviceSyncService().ignoreVolume(assertNonEmptyString(token, 'volume authorization')),
   )
-  ipcMain.handle('devices:pickRoot', () => service.pickRoot())
+  ipcMain.handle('devices:pickRoot', () => getDeviceSyncService().pickRoot())
   ipcMain.handle('devices:pickMusicRoot', (_, reference: unknown, currentMusicRoot: unknown) =>
-    service.pickMusicRoot(
+    getDeviceSyncService().pickMusicRoot(
       assertDeviceRootReference(reference),
       currentMusicRoot === undefined ? undefined : assertNonEmptyString(currentMusicRoot, 'device music root'),
     ),
   )
-  ipcMain.handle('devices:connect', (_, payload: unknown) => service.connect(assertConnectPayload(payload)))
+  ipcMain.handle('devices:connect', (_, payload: unknown) => getDeviceSyncService().connect(assertConnectPayload(payload)))
   ipcMain.handle('devices:updateSettings', (_, deviceId: unknown, settings: unknown) =>
-    service.updateSettings(
+    getDeviceSyncService().updateSettings(
       assertNonEmptyString(deviceId, 'device id'),
       assertSettingsUpdate(settings),
     ),
   )
-  ipcMain.handle('devices:list', () => service.listDevices())
+  ipcMain.handle('devices:list', () => getDeviceSyncService().listDevices())
   ipcMain.handle('devices:overview', (_, deviceId: unknown) =>
-    service.overview(assertNonEmptyString(deviceId, 'device id')),
+    getDeviceSyncService().overview(assertNonEmptyString(deviceId, 'device id')),
   )
   ipcMain.handle('devices:scan', (_, deviceId: unknown) =>
-    service.scan(assertNonEmptyString(deviceId, 'device id')),
+    getDeviceSyncService().scan(assertNonEmptyString(deviceId, 'device id')),
   )
   ipcMain.handle('devices:library', (_, deviceId: unknown, options: unknown) =>
-    service.deviceLibrary(
+    getDeviceSyncService().deviceLibrary(
       assertNonEmptyString(deviceId, 'device id'),
       assertDeviceLibraryOptions(options),
     ),
   )
   ipcMain.handle('devices:analyzeArtwork', (_, deviceId: unknown) =>
-    service.analyzeDeviceArtwork(assertNonEmptyString(deviceId, 'device id')),
+    getDeviceSyncService().analyzeDeviceArtwork(assertNonEmptyString(deviceId, 'device id')),
   )
   ipcMain.handle('devices:rockboxThemes', (_, deviceId: unknown) =>
-    service.rockboxThemes(assertNonEmptyString(deviceId, 'device id')),
+    getDeviceSyncService().rockboxThemes(assertNonEmptyString(deviceId, 'device id')),
   )
   ipcMain.handle('devices:planSync', async (event, payload: unknown) => {
+    const service = getDeviceSyncService()
     const request = assertPlanRequest(payload)
     await ensureLocalAccess(event, await service.localAccessRequirementsForPlan(request))
     return service.planSync(request)
   })
   ipcMain.handle('devices:applySync', async (event, planId: unknown, selection: unknown) => {
+    const service = getDeviceSyncService()
     const id = assertNonEmptyString(planId, 'plan id')
     const safeSelection = assertApplySelection(selection)
     await ensureLocalAccess(event, service.localAccessRequirementsForApply(id, safeSelection))
     return service.applySync(id, safeSelection)
   })
   ipcMain.handle('devices:optimizeArtwork', (_, deviceId: unknown, selection: unknown) =>
-    service.optimizeDeviceArtwork(
+    getDeviceSyncService().optimizeDeviceArtwork(
       assertNonEmptyString(deviceId, 'device id'),
       assertArtworkOptimizationSelection(selection),
     ),
   )
   ipcMain.handle('devices:rockboxThemes:install', (_, deviceId: unknown, paths: unknown) =>
-    service.installRockboxThemes(
+    getDeviceSyncService().installRockboxThemes(
       assertNonEmptyString(deviceId, 'device id'),
       assertPathList(paths),
     ),
   )
   ipcMain.handle('devices:rockboxThemes:delete', (_, deviceId: unknown, themeId: unknown) =>
-    service.deleteRockboxTheme(
+    getDeviceSyncService().deleteRockboxTheme(
       assertNonEmptyString(deviceId, 'device id'),
       assertNonEmptyString(themeId, 'theme id'),
     ),
   )
-  ipcMain.handle('devices:listPendingJournals', () => service.listPendingJournals())
+  ipcMain.handle('devices:listPendingJournals', () => getDeviceSyncService().listPendingJournals())
   ipcMain.handle('devices:resumeJournal', async (event, journalId: unknown) => {
+    const service = getDeviceSyncService()
     const id = assertNonEmptyString(journalId, 'journal id')
     await ensureLocalAccess(event, await service.localAccessRequirementsForJournal(id))
     return service.resumeJournal(id)
   })
   ipcMain.handle('devices:discardJournal', (_, journalId: unknown) =>
-    service.discardJournal(assertNonEmptyString(journalId, 'journal id')),
+    getDeviceSyncService().discardJournal(assertNonEmptyString(journalId, 'journal id')),
   )
 }

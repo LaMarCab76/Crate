@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
 import { binsToBands, getLatestFft, subscribeFftDemand } from '@renderer/utils/fft'
 import { startCappedRafLoop } from '@renderer/utils/rafLoop'
@@ -7,8 +7,8 @@ import { EQ_BAND_LABELS } from '@shared/constants/equalizer'
 
 // Symmetric EMA weight on the previous value — higher = smoother bars.
 const EMA_ALPHA = 0.88
-// Suppress writes when the smoothed lit value barely moves (≈ 0.25% of one
-// segment), so an idle FFT doesn't churn DOM style writes.
+// Suppress repaints when the smoothed lit value barely moves (≈ 0.25% of one
+// segment), so an idle FFT doesn't repaint every frame.
 const LIT_EPSILON = 0.03
 // Boost applied inside the sqrt display curve so that typical FFT values
 // (0.05–0.20) map to a visible bar height rather than near-zero.
@@ -33,6 +33,9 @@ const FULL_PX_PER_BAND = 26
 const COMPACT_MIN_BANDS = 10
 const COMPACT_MAX_BANDS = 32
 const COMPACT_PX_PER_BAND = 24
+const BAND_CLIP_GAP_PX = 5
+const SEGMENT_GAP_PX = 2
+const SEGMENT_RADIUS_PX = 1.5
 
 // The engine downsamples a 1024-bin FFT to 64 log-spaced output bins
 // (FFT_BINS_OUT) over output bin i → raw bin floor(1023^(i/63)). Raw bin r maps
@@ -57,6 +60,118 @@ const DB_TICKS = [
   { label: '-12', y: 52 },
   { label: '-24', y: 80 },
 ] as const
+
+type RgbaColor = [number, number, number, number]
+
+interface SpectrumTheme {
+  bandGap: number
+  clipHeight: number
+  trackPad: number
+  trackRadius: number
+  trackBg: string
+  trackBgVisible: boolean
+  hasTrackInset: boolean
+  trackBorderColor: string
+  clipColor: RgbaColor
+  segLow: RgbaColor
+  segHigh: RgbaColor
+  isGradient: boolean
+}
+
+const DEFAULT_THEME: SpectrumTheme = {
+  bandGap: 4,
+  clipHeight: 4,
+  trackPad: 2,
+  trackRadius: 4,
+  trackBg: 'rgba(255, 255, 255, 0.04)',
+  trackBgVisible: true,
+  hasTrackInset: true,
+  trackBorderColor: 'rgba(0, 0, 0, 0.25)',
+  clipColor: [255, 69, 58, 1],
+  segLow: [180, 180, 190, 1],
+  segHigh: [180, 180, 190, 1],
+  isGradient: false,
+}
+
+let colorProbeCtx: CanvasRenderingContext2D | null | undefined
+
+function getColorProbeCtx(): CanvasRenderingContext2D | null {
+  if (colorProbeCtx !== undefined) return colorProbeCtx
+  if (typeof document === 'undefined') {
+    colorProbeCtx = null
+    return null
+  }
+  const c = document.createElement('canvas')
+  c.width = 1
+  c.height = 1
+  colorProbeCtx = c.getContext('2d', { willReadFrequently: true })
+  return colorProbeCtx
+}
+
+function parseCssColorToRgba(cssColor: string, fallback: RgbaColor): RgbaColor {
+  if (!cssColor || cssColor === 'transparent' || cssColor === 'rgba(0, 0, 0, 0)') {
+    return [0, 0, 0, 0]
+  }
+  const rgbMatch = cssColor.match(
+    /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i,
+  )
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1])
+    const g = Number(rgbMatch[2])
+    const b = Number(rgbMatch[3])
+    const rawA = rgbMatch[4]
+    const a = rawA == null
+      ? 1
+      : rawA.endsWith('%')
+        ? Number.parseFloat(rawA) / 100
+        : Number(rawA)
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+      return [Math.round(r), Math.round(g), Math.round(b), Math.max(0, Math.min(1, a))]
+    }
+  }
+
+  const ctx = getColorProbeCtx()
+  if (!ctx) return fallback
+  try {
+    ctx.clearRect(0, 0, 1, 1)
+    ctx.fillStyle = cssColor
+    ctx.fillRect(0, 0, 1, 1)
+    const data = ctx.getImageData(0, 0, 1, 1).data
+    return [data[0], data[1], data[2], data[3] / 255]
+  } catch {
+    return fallback
+  }
+}
+
+function rgbaCss(color: RgbaColor, alphaScale: number): string {
+  const a = Math.max(0, Math.min(1, color[3] * alphaScale))
+  return `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${a.toFixed(3)})`
+}
+
+function lerpColor(a: RgbaColor, b: RgbaColor, t: number): RgbaColor {
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * t),
+    Math.round(a[1] + (b[1] - a[1]) * t),
+    Math.round(a[2] + (b[2] - a[2]) * t),
+    a[3] + (b[3] - a[3]) * t,
+  ]
+}
+
+function addRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  if (r > 0 && w >= 2 && h >= 2 && typeof ctx.roundRect === 'function') {
+    const clampedR = Math.min(r, w * 0.5, h * 0.5)
+    ctx.roundRect(x, y, w, h, clampedR)
+  } else {
+    ctx.rect(x, y, w, h)
+  }
+}
 
 function freqTickLabel(hz: number): string {
   if (hz >= 1000) {
@@ -86,11 +201,10 @@ interface Props {
   columns?: number
 }
 
-// Pure FFT spectrum. The EQ used to live here as draggable columns, but it now
-// lives only in Settings, so this is a read-only visualizer. Each column is a
-// stack of LED-style segments plus a separate clip LED above it; both read
-// --lit, written once per band per frame on the .spectrum-band element from the
-// JS hot loop. The clip LED lights up when the band tops out.
+// Single high-DPI <canvas> LED spectrum visualizer. Replaces ~1,488 DOM nodes
+// and per-frame CSS color-mix() recalculations with batched Canvas 2D draws
+// while reading exact theme/tint colors from CSS custom properties on mount
+// and theme/artwork changes.
 export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Props) {
   const playbackStatus = usePlaybackStore(s => s.status)
   const sampleRate = usePlaybackStore(s => s.streamInfo?.freq) ?? 44100
@@ -109,8 +223,15 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
   const [miniSegments, setMiniSegments] = useState(MINI_SEGMENTS)
   const segmentCount = isFull ? FULL_SEGMENTS : isCompact ? COMPACT_SEGMENTS : isBar ? BAR_SEGMENTS : miniSegments
 
-  const bandsRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  const bandsRef = useRef<HTMLDivElement>(null)
+  const canvasWrapRef = useRef<HTMLDivElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const clipProbeRef = useRef<HTMLDivElement>(null)
+  const trackProbeRef = useRef<HTMLDivElement>(null)
+  const segLowProbeRef = useRef<HTMLDivElement>(null)
+  const segHighProbeRef = useRef<HTMLDivElement>(null)
+
   const [bandCount, setBandCount] = useState(() => {
     // Honor a forced fullscreen column count on the very first paint so the EQ
     // surface doesn't flash FULL_MIN_BANDS bars before the effect corrects it.
@@ -120,15 +241,273 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
     return isFull ? FULL_MIN_BANDS : isCompact ? COMPACT_MIN_BANDS : MINI_BAND_COUNT
   })
 
-  // Keep the latest band count readable from the rAF loop without re-running
-  // (and thus re-subscribing) the animation effect on every resize.
   const bandCountRef = useRef(bandCount)
   bandCountRef.current = bandCount
+  const segmentCountRef = useRef(segmentCount)
+  segmentCountRef.current = segmentCount
 
-  const bandRefs = useRef<(HTMLDivElement | null)[]>([])
   const smoothedRef = useRef<Float32Array>(new Float32Array(bandCount))
   const bandScratchRef = useRef<Float32Array>(new Float32Array(bandCount))
   const lastLitRef = useRef<Float32Array>(new Float32Array(bandCount))
+  const canvasSizeRef = useRef<{ width: number; height: number; dpr: number }>({ width: 0, height: 0, dpr: 1 })
+  const themeRef = useRef<SpectrumTheme>(DEFAULT_THEME)
+  const segmentColorsRef = useRef<RgbaColor[]>([])
+
+  const rebuildSegmentPalette = useCallback(() => {
+    const theme = themeRef.current
+    const segs = segmentCountRef.current
+    const palette: RgbaColor[] = new Array(segs)
+    for (let idx = 0; idx < segs; idx++) {
+      palette[idx] = theme.isGradient && segs > 0
+        ? lerpColor(theme.segLow, theme.segHigh, idx / segs)
+        : theme.segLow
+    }
+    segmentColorsRef.current = palette
+  }, [])
+
+  const drawSpectrum = useCallback((litValues: Float32Array) => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const { width, height, dpr } = canvasSizeRef.current
+    if (width <= 0 || height <= 0) return
+
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const targetW = Math.max(1, Math.round(width * dpr))
+    const targetH = Math.max(1, Math.round(height * dpr))
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW
+      canvas.height = targetH
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, width, height)
+
+    const n = bandCountRef.current
+    const segs = segmentCountRef.current
+    if (n <= 0 || segs <= 0) return
+
+    const theme = themeRef.current
+    if (segmentColorsRef.current.length !== segs) rebuildSegmentPalette()
+    const palette = segmentColorsRef.current
+
+    const bandGap = theme.bandGap
+    const colW = (width - bandGap * Math.max(0, n - 1)) / n
+    if (colW <= 0.5) return
+
+    const clipH = theme.clipHeight
+    const trackY = clipH + BAND_CLIP_GAP_PX
+    const trackH = Math.max(0, height - trackY)
+    const pad = theme.trackPad
+    const innerW = Math.max(1, colW - pad * 2)
+    const innerH = Math.max(0, trackH - pad * 2)
+    const segH = (innerH - SEGMENT_GAP_PX * Math.max(0, segs - 1)) / segs
+    if (segH <= 0.25) return
+
+    // 1. Track backgrounds & subtle recessed hairlines (batched into 1 path).
+    if (theme.trackBgVisible && trackH > 0) {
+      ctx.beginPath()
+      for (let i = 0; i < n; i++) {
+        const x = i * (colW + bandGap)
+        addRoundedRect(ctx, x, trackY, colW, trackH, theme.trackRadius)
+      }
+      ctx.fillStyle = theme.trackBg
+      ctx.fill()
+      if (theme.hasTrackInset) {
+        ctx.strokeStyle = theme.trackBorderColor
+        ctx.lineWidth = 0.75
+        ctx.stroke()
+      }
+    }
+
+    // 2. Clip LEDs above each band. Batch resting clip LEDs together.
+    let hasRestingClip = false
+    ctx.beginPath()
+    for (let i = 0; i < n; i++) {
+      const lit = i < litValues.length ? litValues[i] : 0
+      const clipLevel = Math.max(0, Math.min(1, lit - (segs - 1)))
+      if (clipLevel <= 0.001) {
+        hasRestingClip = true
+        addRoundedRect(ctx, i * (colW + bandGap), 0, colW, clipH, SEGMENT_RADIUS_PX)
+      }
+    }
+    if (hasRestingClip) {
+      ctx.fillStyle = rgbaCss(theme.clipColor, 0.08)
+      ctx.fill()
+    }
+    for (let i = 0; i < n; i++) {
+      const lit = i < litValues.length ? litValues[i] : 0
+      const clipLevel = Math.max(0, Math.min(1, lit - (segs - 1)))
+      if (clipLevel > 0.001) {
+        ctx.beginPath()
+        addRoundedRect(ctx, i * (colW + bandGap), 0, colW, clipH, SEGMENT_RADIUS_PX)
+        ctx.fillStyle = rgbaCss(theme.clipColor, 0.08 + 0.92 * clipLevel)
+        ctx.fill()
+      }
+    }
+
+    // 3. LED segments. Batch unlit and fully-lit segments to minimize Canvas
+    //    fill() calls per frame while drawing frontier partial segments cleanly.
+    const innerY = trackY + pad
+    const segStep = segH + SEGMENT_GAP_PX
+
+    if (!theme.isGradient) {
+      const baseColor = palette[0] ?? theme.segLow
+      // Batch all unlit segments in a single path.
+      let hasUnlit = false
+      ctx.beginPath()
+      for (let i = 0; i < n; i++) {
+        const lit = i < litValues.length ? litValues[i] : 0
+        const firstUnlit = Math.max(0, Math.ceil(lit))
+        const x = i * (colW + bandGap) + pad
+        for (let idx = firstUnlit; idx < segs; idx++) {
+          hasUnlit = true
+          const row = segs - 1 - idx
+          addRoundedRect(ctx, x, innerY + row * segStep, innerW, segH, SEGMENT_RADIUS_PX)
+        }
+      }
+      if (hasUnlit) {
+        ctx.fillStyle = rgbaCss(baseColor, 0.07)
+        ctx.fill()
+      }
+
+      // Batch all fully-lit segments in a single path.
+      let hasFull = false
+      ctx.beginPath()
+      for (let i = 0; i < n; i++) {
+        const lit = i < litValues.length ? litValues[i] : 0
+        const fullCount = Math.min(segs, Math.floor(lit))
+        const x = i * (colW + bandGap) + pad
+        for (let idx = 0; idx < fullCount; idx++) {
+          hasFull = true
+          const row = segs - 1 - idx
+          addRoundedRect(ctx, x, innerY + row * segStep, innerW, segH, SEGMENT_RADIUS_PX)
+        }
+      }
+      if (hasFull) {
+        ctx.fillStyle = rgbaCss(baseColor, 1)
+        ctx.fill()
+      }
+
+      // Frontier (partially lit) segment — at most one per column.
+      for (let i = 0; i < n; i++) {
+        const lit = i < litValues.length ? litValues[i] : 0
+        const idx = Math.floor(lit)
+        const frac = lit - idx
+        if (idx >= 0 && idx < segs && frac > 0.001) {
+          const x = i * (colW + bandGap) + pad
+          const row = segs - 1 - idx
+          ctx.beginPath()
+          addRoundedRect(ctx, x, innerY + row * segStep, innerW, segH, SEGMENT_RADIUS_PX)
+          ctx.fillStyle = rgbaCss(baseColor, 0.07 + 0.93 * frac)
+          ctx.fill()
+        }
+      }
+    } else {
+      // Gradient mode (.pb-sheet-viz): batch across columns per segment row.
+      for (let idx = 0; idx < segs; idx++) {
+        const color = palette[idx] ?? theme.segLow
+        const row = segs - 1 - idx
+        const y = innerY + row * segStep
+
+        let hasUnlit = false
+        ctx.beginPath()
+        for (let i = 0; i < n; i++) {
+          const lit = i < litValues.length ? litValues[i] : 0
+          if (lit <= idx) {
+            hasUnlit = true
+            addRoundedRect(ctx, i * (colW + bandGap) + pad, y, innerW, segH, SEGMENT_RADIUS_PX)
+          }
+        }
+        if (hasUnlit) {
+          ctx.fillStyle = rgbaCss(color, 0.07)
+          ctx.fill()
+        }
+
+        let hasFull = false
+        ctx.beginPath()
+        for (let i = 0; i < n; i++) {
+          const lit = i < litValues.length ? litValues[i] : 0
+          if (lit >= idx + 1) {
+            hasFull = true
+            addRoundedRect(ctx, i * (colW + bandGap) + pad, y, innerW, segH, SEGMENT_RADIUS_PX)
+          }
+        }
+        if (hasFull) {
+          ctx.fillStyle = rgbaCss(color, 1)
+          ctx.fill()
+        }
+
+        for (let i = 0; i < n; i++) {
+          const lit = i < litValues.length ? litValues[i] : 0
+          if (lit > idx && lit < idx + 1) {
+            ctx.beginPath()
+            addRoundedRect(ctx, i * (colW + bandGap) + pad, y, innerW, segH, SEGMENT_RADIUS_PX)
+            ctx.fillStyle = rgbaCss(color, 0.07 + 0.93 * (lit - idx))
+            ctx.fill()
+          }
+        }
+      }
+    }
+  }, [rebuildSegmentPalette])
+
+  const sampleTheme = useCallback(() => {
+    const bandsEl = bandsRef.current
+    const clipEl = clipProbeRef.current
+    const trackEl = trackProbeRef.current
+    const segLowEl = segLowProbeRef.current
+    const segHighEl = segHighProbeRef.current
+    if (!bandsEl || !clipEl || !trackEl || !segLowEl || !segHighEl) return
+
+    const bandsStyle = window.getComputedStyle(bandsEl)
+    const clipStyle = window.getComputedStyle(clipEl)
+    const trackStyle = window.getComputedStyle(trackEl)
+    const segLowStyle = window.getComputedStyle(segLowEl)
+    const segHighStyle = window.getComputedStyle(segHighEl)
+
+    const bandGap = Number.parseFloat(bandsStyle.columnGap || bandsStyle.gap || '')
+    const clipHeight = Number.parseFloat(clipStyle.height || '')
+    const trackPad = Number.parseFloat(trackStyle.paddingTop || '')
+    const trackRadius = Number.parseFloat(trackStyle.borderTopLeftRadius || '')
+    const trackBgRgba = parseCssColorToRgba(trackStyle.backgroundColor, [255, 255, 255, 0.04])
+    const hasTrackInset = Boolean(trackStyle.boxShadow && trackStyle.boxShadow !== 'none')
+    const rootStyle = rootRef.current ? window.getComputedStyle(rootRef.current) : null
+    const hairline = rootStyle?.getPropertyValue('--gl-hairline').trim()
+    const trackBorderColor = hairline
+      ? rgbaCss(parseCssColorToRgba(hairline, [0, 0, 0, 0.25]), 1)
+      : 'rgba(0, 0, 0, 0.25)'
+
+    const clipColor = parseCssColorToRgba(clipStyle.backgroundColor, DEFAULT_THEME.clipColor)
+    const segLow = parseCssColorToRgba(segLowStyle.backgroundColor, DEFAULT_THEME.segLow)
+    const segHigh = parseCssColorToRgba(segHighStyle.backgroundColor, segLow)
+    const isGradient =
+      Math.abs(segLow[0] - segHigh[0]) > 2
+      || Math.abs(segLow[1] - segHigh[1]) > 2
+      || Math.abs(segLow[2] - segHigh[2]) > 2
+      || Math.abs(segLow[3] - segHigh[3]) > 0.03
+
+    const resolvedGap = Number.isFinite(bandGap)
+      ? bandGap
+      : isFull ? 7 : isCompact ? 4 : 3
+
+    themeRef.current = {
+      bandGap: resolvedGap,
+      clipHeight: Number.isFinite(clipHeight) && clipHeight > 0 ? clipHeight : (isFull ? 6 : isCompact ? 3 : 4),
+      trackPad: Number.isFinite(trackPad) ? trackPad : 2,
+      trackRadius: Number.isFinite(trackRadius) ? trackRadius : 4,
+      trackBg: rgbaCss(trackBgRgba, 1),
+      trackBgVisible: trackBgRgba[3] > 0.002,
+      hasTrackInset,
+      trackBorderColor,
+      clipColor,
+      segLow,
+      segHigh,
+      isGradient,
+    }
+    bandsEl.style.setProperty('--spectrum-col-gap', `${resolvedGap}px`)
+    rebuildSegmentPalette()
+    drawSpectrum(lastLitRef.current)
+  }, [drawSpectrum, isCompact, isFull, rebuildSegmentPalette])
 
   const isElementRectVisible = () => {
     const el = rootRef.current
@@ -154,67 +533,94 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
       .filter(t => t.x >= 0 && t.x <= 1)
   }, [isCompact, isFullscreenSpectrum, sampleRate])
 
-  // Fullscreen modes derive the column count from the bands area width — unless
-  // a fixed `columns` is supplied (EQ surface), in which case we honor it exactly
-  // and skip the ResizeObserver so the bars line up 1:1 with the EQ bands.
+  // Observe theme/tint attribute mutations so canvas colors stay synced with
+  // dark/light mode, accent color, interface switch, and album artwork tint.
+  useEffect(() => {
+    sampleTheme()
+    if (typeof MutationObserver === 'undefined') return
+
+    let frame = 0
+    const scheduleResample = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        sampleTheme()
+      })
+    }
+
+    const observer = new MutationObserver(scheduleResample)
+    const targets = new Set<Element>()
+    if (document.documentElement) targets.add(document.documentElement)
+    if (document.body) targets.add(document.body)
+    const winEl = rootRef.current?.closest('.window')
+    if (winEl) targets.add(winEl)
+    const npFullEl = rootRef.current?.closest('.np-full')
+    if (npFullEl) targets.add(npFullEl)
+
+    for (const target of targets) {
+      observer.observe(target, { attributes: true, attributeFilter: ['class', 'style', 'data-interface'] })
+    }
+
+    return () => {
+      observer.disconnect()
+      if (frame) window.cancelAnimationFrame(frame)
+    }
+  }, [mode, sampleTheme])
+
+  // Track canvas container dimensions, dynamic column count (full/compact),
+  // and dynamic segment count (mini) in a single ResizeObserver.
   useEffect(() => {
     if (!isFullscreenSpectrum) {
       setBandCount(MINI_BAND_COUNT)
-      return
-    }
-    if (columns != null) {
-      // Honor the requested count exactly (down to a single column) so it tracks
-      // the EQ band count even below the width-derived FULL_MIN_BANDS floor; only
-      // cap at the engine's emitted-bin ceiling.
+    } else if (columns != null) {
       const n = Math.max(1, Math.min(FULL_MAX_BANDS, Math.round(columns)))
       setBandCount(prev => (prev === n ? prev : n))
-      return
-    }
-    const el = bandsRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return
-
-    const measure = () => {
-      const w = el.clientWidth
-      if (w <= 0) return
-      const minBands = isCompact ? COMPACT_MIN_BANDS : FULL_MIN_BANDS
-      const maxBands = isCompact ? COMPACT_MAX_BANDS : FULL_MAX_BANDS
-      const pxPerBand = isCompact ? COMPACT_PX_PER_BAND : FULL_PX_PER_BAND
-      const n = Math.max(
-        minBands,
-        Math.min(maxBands, Math.round(w / pxPerBand)),
-      )
-      setBandCount(prev => (prev === n ? prev : n))
     }
 
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
+    const wrap = canvasWrapRef.current
+    if (!wrap || typeof ResizeObserver === 'undefined') return
+
+    const syncGeometry = () => {
+      const w = wrap.clientWidth
+      const h = wrap.clientHeight
+      if (w <= 0 || h <= 0) return
+
+      const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1
+      canvasSizeRef.current = { width: w, height: h, dpr }
+
+      if (isFullscreenSpectrum && columns == null) {
+        const minBands = isCompact ? COMPACT_MIN_BANDS : FULL_MIN_BANDS
+        const maxBands = isCompact ? COMPACT_MAX_BANDS : FULL_MAX_BANDS
+        const pxPerBand = isCompact ? COMPACT_PX_PER_BAND : FULL_PX_PER_BAND
+        const n = Math.max(minBands, Math.min(maxBands, Math.round(w / pxPerBand)))
+        setBandCount(prev => (prev === n ? prev : n))
+      }
+
+      if (isMini) {
+        const trackH = h - themeRef.current.clipHeight - BAND_CLIP_GAP_PX
+        const ledSpace = trackH - themeRef.current.trackPad * 2
+        if (ledSpace > 0) {
+          const n = Math.max(
+            MINI_SEGMENTS,
+            Math.min(MINI_SEGMENTS_MAX, Math.floor((ledSpace + 2) / MINI_SEGMENT_PITCH_PX)),
+          )
+          setMiniSegments(prev => (prev === n ? prev : n))
+        }
+      }
+
+      drawSpectrum(lastLitRef.current)
+    }
+
+    syncGeometry()
+    const ro = new ResizeObserver(syncGeometry)
+    ro.observe(wrap)
     return () => ro.disconnect()
-  }, [isCompact, isFullscreenSpectrum, columns])
+  }, [columns, drawSpectrum, isCompact, isFullscreenSpectrum, isMini])
 
-  // Mini derives its LED count from the column height. The track is flex-sized
-  // by the band column, not by its LEDs, so measuring it can't feed back.
   useEffect(() => {
-    if (!isMini) return
-    const track = bandsRef.current?.querySelector<HTMLElement>('.spectrum-band-track')
-    if (!track || typeof ResizeObserver === 'undefined') return
-
-    const measure = () => {
-      // The track's 2px padding on each side is not LED space.
-      const ledSpace = track.clientHeight - 4
-      if (ledSpace <= 0) return
-      const n = Math.max(
-        MINI_SEGMENTS,
-        Math.min(MINI_SEGMENTS_MAX, Math.floor((ledSpace + 2) / MINI_SEGMENT_PITCH_PX)),
-      )
-      setMiniSegments(prev => (prev === n ? prev : n))
-    }
-
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(track)
-    return () => ro.disconnect()
-  }, [isMini])
+    rebuildSegmentPalette()
+    drawSpectrum(lastLitRef.current)
+  }, [bandCount, drawSpectrum, rebuildSegmentPalette, segmentCount])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -271,22 +677,20 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
     if (!shouldAnimate) {
       smoothedRef.current.fill(0)
       lastLitRef.current.fill(0)
-      for (const el of bandRefs.current) {
-        if (el) {
-          el.style.setProperty('--lit', '0')
-        }
-      }
+      drawSpectrum(lastLitRef.current)
       return
     }
 
-    // Visible visualizers always use the live high-rate FFT feed. Cached
-    // analysis is reserved for compact table indicators.
-    const stopDemand = subscribeFftDemand('full')
-    // Force a write on the first frame even if the value didn't change.
+    // Demand only the FFT cadence this visualizer mode needs ('mini' for
+    // sidebar/bar strips, 'full' -> 'screen' for fullscreen/sheet/EQ).
+    const demandMode = isFullscreenSpectrum ? 'full' : 'mini'
+    const stopDemand = subscribeFftDemand(demandMode)
+    // Force a paint on the first frame even if values start at 0.
     lastLitRef.current.fill(-1)
 
     const tick = () => {
       const n = bandCountRef.current
+      const segs = segmentCountRef.current
       // The column count can change between frames (full-mode resize); resize
       // the scratch/state buffers to match before sampling.
       if (smoothedRef.current.length !== n) {
@@ -297,19 +701,19 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
       const targets = binsToBands(getLatestFft(), n, bandScratchRef.current)
       const smoothed = smoothedRef.current
       const lastLit = lastLitRef.current
+      let dirty = false
       for (let i = 0; i < n; i++) {
         smoothed[i] = smoothed[i] * EMA_ALPHA + targets[i] * (1 - EMA_ALPHA)
-        const el = bandRefs.current[i]
-        if (!el) continue
         const lit = Math.max(
           0,
-          Math.min(segmentCount, Math.sqrt(smoothed[i] * FFT_DISPLAY_GAIN) * segmentCount),
+          Math.min(segs, Math.sqrt(smoothed[i] * FFT_DISPLAY_GAIN) * segs),
         )
         if (Math.abs(lit - lastLit[i]) >= LIT_EPSILON) {
           lastLit[i] = lit
-          el.style.setProperty('--lit', lit.toFixed(2))
+          dirty = true
         }
       }
+      if (dirty) drawSpectrum(lastLit)
     }
 
     // Cap at 60 FPS: the engine never emits FFT faster than that, so a higher
@@ -319,7 +723,7 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
       stopDemand()
       handle.stop()
     }
-  }, [active, playbackStatus, windowVisible, elementVisible, isFullscreenSpectrum, segmentCount])
+  }, [active, drawSpectrum, playbackStatus, windowVisible, elementVisible, isFullscreenSpectrum])
 
   return (
     <div
@@ -336,31 +740,27 @@ export function SpectrumVisualizer({ mode = 'mini', active = true, columns }: Pr
               ))}
             </div>
           )}
-          <div className="spectrum-bands" ref={bandsRef}>
-            {Array.from({ length: bandCount }).map((_, i) => {
-              // Mini keeps frequency labels but shows only every other one so
-              // they don't crowd; full mode uses the dedicated axis below.
-              const label = !isFullscreenSpectrum && !isBar && i % 2 === 0 ? EQ_BAND_LABELS[i] : null
-              return (
-                <div
-                  className="spectrum-band"
-                  key={i}
-                  ref={el => { bandRefs.current[i] = el }}
-                >
-                  <div className="spectrum-clip" aria-hidden="true" />
-                  <div className="spectrum-band-track">
-                    {Array.from({ length: segmentCount }).map((_, segIdx) => (
-                      <div
-                        key={segIdx}
-                        className="spectrum-segment"
-                        style={{ '--idx': segmentCount - 1 - segIdx } as CSSProperties}
-                      />
-                    ))}
-                  </div>
-                  {!isFullscreenSpectrum && <div className="spectrum-hz">{label ?? ' '}</div>}
-                </div>
-              )
-            })}
+          <div className="spectrum-bands spectrum-bands-canvas" ref={bandsRef}>
+            <div className="spectrum-canvas-wrap" ref={canvasWrapRef}>
+              <canvas ref={canvasRef} className="spectrum-canvas" aria-hidden="true" />
+            </div>
+            {!isFullscreenSpectrum && (
+              <div className="spectrum-hz-row" aria-hidden="true">
+                {Array.from({ length: bandCount }, (_, i) => {
+                  // Mini keeps frequency labels but shows only every other one so
+                  // they don't crowd; full mode uses the dedicated axis below.
+                  const label = !isBar && i % 2 === 0 ? EQ_BAND_LABELS[i] : null
+                  return <div key={i} className="spectrum-hz">{label ?? ' '}</div>
+                })}
+              </div>
+            )}
+            <div className="spectrum-style-probe" aria-hidden="true">
+              <div ref={clipProbeRef} className="spectrum-clip" style={{ '--lit': 999, '--seg': 1 } as CSSProperties} />
+              <div ref={trackProbeRef} className="spectrum-band-track">
+                <div ref={segLowProbeRef} className="spectrum-segment" style={{ '--lit': 999, '--idx': 0, '--seg': 1 } as CSSProperties} />
+                <div ref={segHighProbeRef} className="spectrum-segment" style={{ '--lit': 999, '--idx': 1, '--seg': 1 } as CSSProperties} />
+              </div>
+            </div>
           </div>
         </div>
         {isFullscreenSpectrum && (

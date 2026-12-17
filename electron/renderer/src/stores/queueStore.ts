@@ -740,27 +740,31 @@ if (typeof window !== 'undefined' && window.api?.audio) {
   queueListenerCleanups.push(usePlaybackStore.subscribe(state => {
     const queue = useQueueStore.getState()
     const { tracks, isTrackTransitioning } = queue
-    if (!useTweakStore.getState().tweak.gapless) return
-    const targetIndex = gaplessPreloadTargetIndex ?? selectNextIndex(queue)
-    const next = targetIndex == null ? undefined : tracks[targetIndex]
-    const nextPath = next?.path ?? null
-    if (shouldPreloadUpcomingTrack({
+    if (tracks.length === 0 || !useTweakStore.getState().tweak.gapless) return
+    // Check playback status, remaining-time window, stream readiness, and
+    // transition state before running selectNextIndex (which is O(Q) in shuffle).
+    if (!shouldPreloadUpcomingTrack({
       status: state.status,
       durationSec: state.durationSec,
       positionSec: state.positionSec,
       streamSource: state.streamSource,
       bufferComplete: state.bufferComplete,
       isTrackTransitioning,
-      nextPath,
-      alreadyPreloadedPath: gaplessPreloadFiredFor,
-    }) && next?.path) {
-      const retryAt = gaplessPreloadRetryAtByPath.get(next.path)
-      if (retryAt != null && retryAt > Date.now()) return
-      if (retryAt != null) gaplessPreloadRetryAtByPath.delete(next.path)
-      gaplessPreloadFiredFor = next.path
-      gaplessPreloadTargetIndex = targetIndex
-      void preloadUpcomingTrack(next)
+      nextPath: '__preload-window-probe__',
+      alreadyPreloadedPath: null,
+    })) {
+      return
     }
+    const targetIndex = gaplessPreloadTargetIndex ?? selectNextIndex(queue)
+    const next = targetIndex == null ? undefined : tracks[targetIndex]
+    const nextPath = next?.path ?? null
+    if (!next || !nextPath || gaplessPreloadFiredFor === nextPath) return
+    const retryAt = gaplessPreloadRetryAtByPath.get(nextPath)
+    if (retryAt != null && retryAt > Date.now()) return
+    if (retryAt != null) gaplessPreloadRetryAtByPath.delete(nextPath)
+    gaplessPreloadFiredFor = nextPath
+    gaplessPreloadTargetIndex = targetIndex
+    void preloadUpcomingTrack(next)
   }))
 
   // Gapless path: end-of-stream callback swapped to the preloaded stream.
@@ -834,6 +838,9 @@ export function useQueueHistory(): Track[] {
 }
 export function useQueueReorderMode(): boolean {
   return useQueueStore(s => s.queueReorderMode)
+}
+export function useQueueNextTrack(): Track | null {
+  return useQueueStore(s => s.tracks[s.currentIndex + 1] ?? null)
 }
 export function useQueueUpNext(): Track[] {
   // useShallow compares element-wise so the returned array gets memoized and

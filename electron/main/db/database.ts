@@ -13,6 +13,14 @@ function databasePath(): string {
   return join(userData, 'crate.db')
 }
 
+function applyOptionalPragma(db: BetterSqliteDatabase, pragma: string): void {
+  try {
+    db.pragma(pragma)
+  } catch (error) {
+    console.warn(`[db] optional PRAGMA ${pragma} failed:`, error)
+  }
+}
+
 export function getDatabase(): BetterSqliteDatabase {
   if (dbInstance) return dbInstance
 
@@ -29,6 +37,9 @@ export function getDatabase(): BetterSqliteDatabase {
     db.pragma('journal_mode = WAL')
     db.pragma('foreign_keys = ON')
     db.pragma('synchronous = NORMAL')
+    applyOptionalPragma(db, 'cache_size = -64000')
+    applyOptionalPragma(db, 'temp_store = MEMORY')
+    applyOptionalPragma(db, 'mmap_size = 268435456')
 
     const compileOptions = db.pragma('compile_options') as Array<{ compile_options: string }>
     const flatOptions = compileOptions.map(r => r.compile_options)
@@ -54,8 +65,14 @@ export function getDatabase(): BetterSqliteDatabase {
 
 export function closeDatabase(): void {
   if (dbInstance) {
-    dbInstance.close()
+    const db = dbInstance
     dbInstance = null
+    try {
+      db.pragma('optimize')
+    } catch (error) {
+      console.warn('[db] PRAGMA optimize failed during close:', error)
+    }
+    db.close()
   }
 }
 

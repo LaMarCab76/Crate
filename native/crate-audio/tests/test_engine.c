@@ -453,11 +453,33 @@ static void test_volume_eq_and_analysis(ca_player *p) {
   for (int k = 1; k < CA_FFT_BINS; k++) if (fft[k] > fft[peak]) peak = k;
   CHECK(peak == 20 || peak == 21, "FFT peak at bin %d (440 Hz is bin 20.4)", peak);
 
-  /* EQ: compare against the offline filter on the same samples. */
-  float freqs[1] = {1000.0f};
-  float gains[1] = {6.0f};
+  /* Repeated get_fft over identical tap returns cached magnitudes bit-identically. */
+  float fft2[CA_FFT_BINS];
+  CHECK(ca_player_get_fft(p, fft2) == CA_OK, "fft cached");
+  CHECK(memcmp(fft, fft2, sizeof fft) == 0, "cached FFT differs from first call");
+
+  /* Fused tap FFT matches standalone ca_fft_run on the same pre-volume audio. */
+  {
+    ca_fft *ref_fft = ca_fft_create();
+    float ref_in[CA_FFT_SIZE * 2];
+    float ref_out[CA_FFT_BINS];
+    for (int i = 0; i < CA_FFT_SIZE; i++) {
+      long long frame = 8192 - CA_FFT_SIZE + i;
+      ref_in[i * 2] = (float)tone_quantized(0, frame, 44100, 16);
+      ref_in[i * 2 + 1] = (float)tone_quantized(1, frame, 44100, 16);
+    }
+    ca_fft_run(ref_fft, ref_in, CA_FFT_SIZE, 2, ref_out);
+    double fft_diff = 0;
+    for (int k = 0; k < CA_FFT_BINS; k++) fft_diff = fmax(fft_diff, fabs(fft[k] - ref_out[k]));
+    CHECK(fft_diff < 1e-5, "player fused FFT differs from ca_fft_run by %g", fft_diff);
+    ca_fft_destroy(ref_fft);
+  }
+
+  /* EQ: compare against the offline filter on the same samples (including a 0 dB band). */
+  float freqs[2] = {1000.0f, 500.0f};
+  float gains[2] = {6.0f, 0.0f};
   ca_player_set_volume(p, 1.0f);
-  ca_player_set_eq(p, 1, 1, freqs, gains, 1.0f);
+  ca_player_set_eq(p, 1, 2, freqs, gains, 1.0f);
   ca_player_seek(p, 0.0);
   capture eq = {0};
   render_until(p, &eq, 0, 0, 8192);
@@ -475,6 +497,58 @@ static void test_volume_eq_and_analysis(ca_player *p) {
   for (int i = 4096 * 2; i < 8192 * 2; i++) worst = fmax(worst, fabs(eq.segments[0].data[i] - expected[i]));
   CHECK(worst < 1e-5, "EQ in the player differs from the offline filter (%g)", worst);
   ca_player_set_eq(p, 0, 0, NULL, NULL, 1.0f);
+
+  /* Two simultaneous players mix cleanly (overwrite=1 then overwrite=0). */
+  {
+    ca_player *p2 = ca_player_create(0);
+    ca_decoder *dec2 = open_fixture("ref-44100-16-stereo.wav");
+    CHECK(p2 != NULL && dec2 != NULL, "second player setup");
+    if (p2 && dec2) {
+      ca_player_set_volume(p, 0.25f);
+      ca_player_set_volume(p2, 0.25f);
+      ca_player_seek(p, 0.0);
+      ca_player_set_source(p2, dec2, 1.0f, 81);
+      ca_player_play(p2);
+      capture mixed = {0};
+      /* Wait until both players have decoded enough audio before rendering. */
+      for (int i = 0; i < 2000 && (ca__player_buffered_frames(p) < 4096 || ca__player_buffered_frames(p2) < 4096); i++) {
+        ca_sleep_ms(1);
+      }
+      render_until(p, &mixed, 0, 0, 4096);
+      double mix_worst = 0;
+      for (long long i = BLOCK; i < 4096; i++) {
+        double want = 0.5 * tone_quantized(0, i, 44100, 16);
+        mix_worst = fmax(mix_worst, fabs(mixed.segments[0].data[i * 2] - want));
+      }
+      CHECK(mix_worst < 1e-5, "2-player mix error %g", mix_worst);
+      ca_player_detach(p2);
+      capture_free(&mixed);
+    }
+    ca_player_destroy(p2);
+    ca_decoder_close(dec2);
+    ca_player_set_volume(p, 1.0f);
+  }
+
+  /* Tap gating: stops copying after grace window without queries, resumes on demand. */
+  {
+    ca_player_detach(p);
+    ca_decoder_seek(dec, 0.0);
+    ca_player_set_source(p, dec, 1.0f, 82);
+    ca_player_play(p);
+    capture long_cap = {0};
+    render_until(p, &long_cap, 0, 0, 24576);
+    /* Demand grace was 16384; tap should have disengaged and report silence until queried again. */
+    float idle_levels[4] = {1, 1, 1, 1};
+    CHECK(ca_player_get_levels(p, 0.035f, idle_levels) == CA_OK, "idle levels query");
+    CHECK(idle_levels[0] == 0.0f && idle_levels[2] == 0.0f, "expected tap gated off after grace window");
+    /* Now that get_levels re-armed demand, rendering 2048 frames repopulates fresh tap data. */
+    render_until(p, &long_cap, 0, 0, 24576 + 2048);
+    float resumed_levels[4] = {0};
+    CHECK(ca_player_get_levels(p, 0.035f, resumed_levels) == CA_OK, "resumed levels query");
+    CHECK(fabs(resumed_levels[0] - 0.5) < 0.01 && fabs(resumed_levels[1] - 0.4) < 0.01,
+          "resumed levels %g %g", resumed_levels[0], resumed_levels[1]);
+    capture_free(&long_cap);
+  }
 
   ca_player_detach(p);
   ca_decoder_close(dec);

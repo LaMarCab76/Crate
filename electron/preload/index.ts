@@ -19,6 +19,7 @@ import type {
   ImportProgressEvent,
   LevelsEvent,
   LibraryBackupStatePayload,
+  LibraryChangedEvent,
   LibraryScanLogPayload,
   LibraryScanRun,
   ListTracksOpts,
@@ -232,7 +233,7 @@ const api: Api = {
 
     onImportProgress: (h) => subscribe<ImportProgressEvent>('library:import:progress', h),
     onImportComplete: (h) => subscribe<ImportCompleteEvent>('library:import:complete', h),
-    onLibraryChanged: (h) => subscribe<void>('library:changed', () => h()),
+    onLibraryChanged: (h) => subscribe<LibraryChangedEvent | undefined>('library:changed', h),
   },
   queue: {
     save: (payload: QueueSnapshotPayload) =>

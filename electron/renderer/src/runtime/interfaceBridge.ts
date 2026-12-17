@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { InterfaceGuestRequest } from '@shared/types/interfaces'
+import type { Track } from '@shared/types/library'
 import { useLibraryStore } from '../stores/libraryStore'
 import { usePlaybackStore } from '../stores/playbackStore'
 import { useQueueStore } from '../stores/queueStore'
@@ -95,26 +96,100 @@ export async function executeInterfaceRequest(request: InterfaceGuestRequest, na
   }
 }
 
-export function useInterfaceBridge(navigate: (route: string) => void, route: string): void {
+export interface InterfacePlaybackSnapshotInput {
+  status: string
+  currentTrack: Track | null
+  positionSec: number
+  durationSec: number
+  volume: number
+}
+
+export interface InterfaceQueueSnapshotInput {
+  tracks: Track[]
+  currentIndex: number
+  shuffle: boolean
+  repeat: string
+}
+
+export function createInterfaceGuestStateBuilder() {
+  let lastCurrentTrack: Track | null | undefined = undefined
+  let cachedCurrentTrack: ReturnType<typeof interfaceTrack> | null = null
+  let lastQueueTracks: Track[] | null = null
+  let cachedMappedTracks: ReturnType<typeof interfaceTrack>[] = []
+  let lastQueueIndex = -2
+  let lastQueueShuffle: boolean | null = null
+  let lastQueueRepeat: string | null = null
+  let cachedQueue: {
+    tracks: ReturnType<typeof interfaceTrack>[]
+    total: number
+    currentIndex: number
+    shuffle: boolean
+    repeat: string
+  } | null = null
+
+  return (playback: InterfacePlaybackSnapshotInput, queue: InterfaceQueueSnapshotInput, route: string) => {
+    if (playback.currentTrack !== lastCurrentTrack) {
+      lastCurrentTrack = playback.currentTrack
+      cachedCurrentTrack = playback.currentTrack ? interfaceTrack(playback.currentTrack) : null
+    }
+
+    let queueChanged = cachedQueue === null
+    if (queue.tracks !== lastQueueTracks) {
+      lastQueueTracks = queue.tracks
+      cachedMappedTracks = queue.tracks.slice(0, 250).map(interfaceTrack)
+      queueChanged = true
+    }
+    if (
+      queueChanged ||
+      queue.currentIndex !== lastQueueIndex ||
+      queue.shuffle !== lastQueueShuffle ||
+      queue.repeat !== lastQueueRepeat
+    ) {
+      lastQueueIndex = queue.currentIndex
+      lastQueueShuffle = queue.shuffle
+      lastQueueRepeat = queue.repeat
+      cachedQueue = {
+        tracks: cachedMappedTracks,
+        total: queue.tracks.length,
+        currentIndex: queue.currentIndex,
+        shuffle: queue.shuffle,
+        repeat: queue.repeat,
+      }
+    }
+
+    return {
+      playback: {
+        status: playback.status,
+        currentTrack: cachedCurrentTrack,
+        positionSec: playback.positionSec,
+        durationSec: playback.durationSec,
+        volume: playback.volume,
+      },
+      queue: cachedQueue!,
+      route,
+    }
+  }
+}
+
+export function useInterfaceBridge(navigate: (route: string) => void, route: string, active = true): void {
   const navigateRef = useRef(navigate)
   const routeRef = useRef(route)
   const publishRef = useRef<(() => void) | null>(null)
   navigateRef.current = navigate
   routeRef.current = route
   useEffect(() => {
+    if (!active) return
     const api = window.api?.interfaces
     if (!api) return
     let disposed = false
     let pending: ReturnType<typeof setTimeout> | undefined
+    const buildSnapshot = createInterfaceGuestStateBuilder()
     const publish = () => {
       if (disposed) return
       const playback = usePlaybackStore.getState()
       const queue = useQueueStore.getState()
-      void api.updateGuestState({
-        playback: { status: playback.status, currentTrack: playback.currentTrack ? interfaceTrack(playback.currentTrack) : null, positionSec: playback.positionSec, durationSec: playback.durationSec, volume: playback.volume },
-        queue: { tracks: queue.tracks.slice(0, 250).map(interfaceTrack), total: queue.tracks.length, currentIndex: queue.currentIndex, shuffle: queue.shuffle, repeat: queue.repeat },
-        route: routeRef.current,
-      }).catch(() => { /* guest may have been replaced */ })
+      void api.updateGuestState(buildSnapshot(playback, queue, routeRef.current))
+        .catch(() => { /* guest may have been replaced */ })
     }
     publishRef.current = publish
     const schedule = () => {
@@ -127,12 +202,31 @@ export function useInterfaceBridge(navigate: (route: string) => void, route: str
         error => api.respond({ requestId: request.requestId, error: error instanceof Error ? error.message : 'No se pudo completar la acción.' }),
       ).catch(() => { /* request was cancelled on interface switch */ })
     })
-    const offPlayback = usePlaybackStore.subscribe(schedule)
-    const offQueue = useQueueStore.subscribe(schedule)
+    const offPlayback = usePlaybackStore.subscribe((state, previous) => {
+      if (
+        state.status !== previous.status ||
+        state.currentTrack !== previous.currentTrack ||
+        state.positionSec !== previous.positionSec ||
+        state.durationSec !== previous.durationSec ||
+        state.volume !== previous.volume
+      ) {
+        schedule()
+      }
+    })
+    const offQueue = useQueueStore.subscribe((state, previous) => {
+      if (
+        state.tracks !== previous.tracks ||
+        state.currentIndex !== previous.currentIndex ||
+        state.shuffle !== previous.shuffle ||
+        state.repeat !== previous.repeat
+      ) {
+        schedule()
+      }
+    })
     const offSelection = api.onSelectionChanged(schedule)
     publish()
     return () => { publishRef.current = null; disposed = true; if (pending != null) clearTimeout(pending); offRequest(); offPlayback(); offQueue(); offSelection() }
-  }, [])
+  }, [active])
   useEffect(() => {
     publishRef.current?.()
   }, [route])

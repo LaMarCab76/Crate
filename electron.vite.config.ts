@@ -55,6 +55,22 @@ export default defineConfig({
       outDir: 'out/renderer',
       rollupOptions: {
         input: resolve(__dirname, 'electron/renderer/index.html'),
+        output: {
+          manualChunks(id) {
+            const normalized = id.replace(/\\/g, '/')
+            if (!normalized.includes('/node_modules/')) return
+            if (
+              normalized.includes('/node_modules/react/') ||
+              normalized.includes('/node_modules/react-dom/') ||
+              normalized.includes('/node_modules/scheduler/')
+            ) {
+              return 'react-vendor'
+            }
+            if (normalized.includes('/node_modules/zustand/')) {
+              return 'state-vendor'
+            }
+          },
+        },
       },
     },
     plugins: [react()],

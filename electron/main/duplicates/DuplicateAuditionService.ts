@@ -149,7 +149,6 @@ export class DuplicateAuditionService {
         rightDurationSec: this.streams.right.duration,
         error: null,
       }
-      this.startProgress()
       this.publish()
       return this.getState()
     } catch (error) {
@@ -178,6 +177,7 @@ export class DuplicateAuditionService {
     const stream = this.streams[side]
     if (!stream) throw new Error('La pista todavía no está lista para escuchar.')
     const previousSide = this.state.activeSide
+    let switchedPositionSec: number | null = null
     if (previousSide && previousSide !== side) {
       const previous = this.streams[previousSide]
       if (previous) {
@@ -189,27 +189,41 @@ export class DuplicateAuditionService {
         const equivalent = previousSide === 'left'
           ? previousPosition + (this.detail?.alignmentOffsetSeconds ?? 0)
           : previousPosition - (this.detail?.alignmentOffsetSeconds ?? 0)
-        this.seekStream(stream, equivalent)
+        switchedPositionSec = clamp(equivalent, stream.duration)
+        this.seekStream(stream, switchedPositionSec)
       }
     }
     try {
       stream.player.play()
     } catch (error) {
+      this.stopProgress()
+      if (this.state.status === 'playing') {
+        this.state = { ...this.state, status: 'paused', comparingSegmentIndex: null }
+        this.publish()
+      }
       throw new Error(`No se pudo iniciar la audición: ${error instanceof Error ? error.message : String(error)}`)
     }
     this.state = {
       ...this.state,
       activeSide: side,
       status: 'playing',
+      leftPositionSec: side === 'left' && switchedPositionSec != null
+        ? switchedPositionSec
+        : this.state.leftPositionSec,
+      rightPositionSec: side === 'right' && switchedPositionSec != null
+        ? switchedPositionSec
+        : this.state.rightPositionSec,
       comparingSegmentIndex: null,
       error: null,
     }
+    this.startProgress()
     this.publish()
     return this.getState()
   }
 
   pause(): DuplicateAuditionState {
     this.cancelComparison()
+    this.stopProgress()
     for (const stream of Object.values(this.streams)) {
       if (stream) stream.player.pause()
     }
@@ -246,23 +260,30 @@ export class DuplicateAuditionService {
     }
     this.pause()
     const durationMs = Math.max(1, Math.round(playback.durationSec * 1000))
-    this.seekStream(left, playback.leftStartSec)
-    this.seekStream(right, playback.rightStartSec)
+    const leftStartSec = clamp(playback.leftStartSec, left.duration)
+    const rightStartSec = clamp(playback.rightStartSec, right.duration)
+    this.seekStream(left, leftStartSec)
+    this.seekStream(right, rightStartSec)
     left.player.play()
     this.state = {
       ...this.state,
       activeSide: 'left',
       status: 'playing',
+      leftPositionSec: leftStartSec,
+      rightPositionSec: rightStartSec,
       comparingSegmentIndex: request.segmentIndex,
     }
+    this.startProgress()
     this.publish()
     const first = setTimeout(() => {
       left.player.pause()
       right.player.play()
+      this.updatePositions()
       this.state = { ...this.state, activeSide: 'right', status: 'playing' }
       this.publish()
       const second = setTimeout(() => {
         right.player.pause()
+        this.stopProgress()
         this.updatePositions()
         this.state = { ...this.state, status: 'paused', comparingSegmentIndex: null }
         this.publish()
@@ -340,10 +361,6 @@ export class DuplicateAuditionService {
     }
   }
 
-  private position(stream: AuditionStream): number {
-    return clamp(stream.player.status().position, stream.duration)
-  }
-
   private seekStream(stream: AuditionStream, seconds: number): void {
     stream.player.seek(clamp(seconds, stream.duration))
   }
@@ -351,24 +368,35 @@ export class DuplicateAuditionService {
   private updatePositions(): void {
     const left = this.streams.left
     const right = this.streams.right
+    const leftStatus = left ? left.player.status() : null
+    const rightStatus = right ? right.player.status() : null
+    const activeStatus = this.state.activeSide === 'left'
+      ? leftStatus
+      : this.state.activeSide === 'right'
+        ? rightStatus
+        : null
+    const finishedPlaying = Boolean(
+      activeStatus
+      && this.state.status === 'playing'
+      && activeStatus.state !== CA_PLAYER_PLAYING
+      && this.state.comparingSegmentIndex == null,
+    )
     this.state = {
       ...this.state,
-      leftPositionSec: left ? this.position(left) : 0,
-      rightPositionSec: right ? this.position(right) : 0,
+      leftPositionSec: left && leftStatus ? clamp(leftStatus.position, left.duration) : 0,
+      rightPositionSec: right && rightStatus ? clamp(rightStatus.position, right.duration) : 0,
+      status: finishedPlaying ? 'paused' : this.state.status,
     }
-    const active = this.state.activeSide ? this.streams[this.state.activeSide] : null
-    if (
-      active
-      && this.state.status === 'playing'
-      && active.player.status().state !== CA_PLAYER_PLAYING
-      && this.state.comparingSegmentIndex == null
-    ) this.state = { ...this.state, status: 'paused' }
+    if (finishedPlaying) this.stopProgress()
   }
 
   private startProgress(): void {
     this.stopProgress()
     this.progressTimer = setInterval(() => {
-      if (this.state.status === 'closed' || this.state.status === 'loading') return
+      if (this.state.status !== 'playing') {
+        this.stopProgress()
+        return
+      }
       this.updatePositions()
       this.publish()
     }, PROGRESS_INTERVAL_MS)

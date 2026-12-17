@@ -63,20 +63,39 @@ void ca_mutex_lock(ca_mutex *m) { pthread_mutex_lock(m); }
 void ca_mutex_unlock(ca_mutex *m) { pthread_mutex_unlock(m); }
 int ca_mutex_trylock(ca_mutex *m) { return pthread_mutex_trylock(m) == 0; }
 
-void ca_cond_init(ca_cond *c) { pthread_cond_init(c, NULL); }
+void ca_cond_init(ca_cond *c) {
+#if defined(__APPLE__)
+  pthread_cond_init(c, NULL);
+#else
+  pthread_condattr_t attr;
+  pthread_condattr_init(&attr);
+  pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+  pthread_cond_init(c, &attr);
+  pthread_condattr_destroy(&attr);
+#endif
+}
+
 void ca_cond_destroy(ca_cond *c) { pthread_cond_destroy(c); }
 void ca_cond_wait(ca_cond *c, ca_mutex *m) { pthread_cond_wait(c, m); }
 
 int ca_cond_timedwait(ca_cond *c, ca_mutex *m, uint32_t milliseconds) {
+#if defined(__APPLE__)
+  struct timespec rel = {
+    (time_t)(milliseconds / 1000),
+    (long)(milliseconds % 1000) * 1000000L
+  };
+  return pthread_cond_timedwait_relative_np(c, m, &rel) == ETIMEDOUT ? 1 : 0;
+#else
   struct timespec deadline;
-  clock_gettime(CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += milliseconds / 1000;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += (time_t)(milliseconds / 1000);
   deadline.tv_nsec += (long)(milliseconds % 1000) * 1000000L;
   if (deadline.tv_nsec >= 1000000000L) {
     deadline.tv_sec += 1;
     deadline.tv_nsec -= 1000000000L;
   }
   return pthread_cond_timedwait(c, m, &deadline) == ETIMEDOUT ? 1 : 0;
+#endif
 }
 
 void ca_cond_signal(ca_cond *c) { pthread_cond_signal(c); }

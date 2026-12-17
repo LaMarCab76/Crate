@@ -21,7 +21,6 @@ typedef struct {
 static ca_known_device g_devices[CA_MAX_DEVICES];
 static int g_device_total;
 static ca_device_caps g_caps;          /* caps of the open device */
-static int g_expected_stop;
 
 static const int STANDARD_RATES[] = {8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000,
                                      176400, 192000, 352800, 384000, 705600, 768000};
@@ -258,13 +257,14 @@ CA_API int ca_device_get_caps(const char *device_id, int32_t exclusive, ca_devic
 
 void ca__engine_mix(float *out, uint32_t frames) {
   int channels = g_engine.out_channels;
-  memset(out, 0, sizeof(float) * frames * (size_t)channels);
+  int wrote = 0;
   atomic_fetch_add_explicit(&g_engine.mix_epoch, 1, memory_order_acq_rel);
   for (int i = 0; i < CA_MAX_PLAYERS; i++) {
     ca_player *p = atomic_load_explicit(&g_engine.players[i], memory_order_acquire);
-    if (p) ca__player_consume(p, out, frames, channels);
+    if (p && ca__player_consume(p, out, frames, channels, !wrote)) wrote = 1;
   }
   atomic_fetch_add_explicit(&g_engine.mix_epoch, 1, memory_order_acq_rel);
+  if (!wrote) memset(out, 0, sizeof(float) * frames * (size_t)channels);
 }
 
 void ca__engine_wait_for_mix(void) {
@@ -297,16 +297,22 @@ static void data_callback(ma_device *device, void *output, const void *input, ma
 }
 
 static void notification_callback(const ma_device_notification *notification) {
+  int wake = 0;
   switch (notification->type) {
     case ma_device_notification_type_rerouted:
       atomic_store(&g_engine.notify_rerouted, 1);
+      wake = 1;
       break;
     case ma_device_notification_type_stopped:
-      if (!g_expected_stop) atomic_store(&g_engine.notify_stopped, 1);
+      if (!atomic_load(&g_engine.expected_stop)) {
+        atomic_store(&g_engine.notify_stopped, 1);
+        wake = 1;
+      }
       break;
     default:
       break;
   }
+  if (wake) ca__engine_wake_control();
 }
 
 void ca__engine_render(float *out, uint32_t frames, int *rate, int *channels_out) {
@@ -372,9 +378,9 @@ static ma_format device_format_for_bits(int bits) {
 
 static void stop_device_locked(void) {
   if (!g_engine.device_open || (g_engine.flags & CA_INIT_NO_DEVICE)) return;
-  g_expected_stop = 1;
+  atomic_store(&g_engine.expected_stop, 1);
   ma_device_uninit(&g_engine.device);
-  g_expected_stop = 0;
+  atomic_store(&g_engine.expected_stop, 0);
   atomic_store(&g_engine.device_running, 0);
 }
 
@@ -673,6 +679,21 @@ CA_API int ca_output_get_info(ca_output_info *out) {
 
 /* --------------------------------------------------------- control thread */
 
+void ca__engine_wake_control(void) {
+  ca_mutex_lock(&g_engine.control_lock);
+  g_engine.control_woke = 1;
+  ca_cond_signal(&g_engine.control_cond);
+  ca_mutex_unlock(&g_engine.control_lock);
+}
+
+void ca__engine_wake_control_rt(void) {
+  if (ca_mutex_trylock(&g_engine.control_lock)) {
+    g_engine.control_woke = 1;
+    ca_cond_signal(&g_engine.control_cond);
+    ca_mutex_unlock(&g_engine.control_lock);
+  }
+}
+
 static void handle_pending_switch(void) {
   ca_player *main = main_player();
   if (!main || !atomic_load(&main->drained_flag) || !atomic_load(&main->switch_flag)) return;
@@ -687,19 +708,45 @@ static void handle_pending_switch(void) {
 static void control_thread(void *arg) {
   (void)arg;
   ca__platform_thread_init();
-  ca_mutex_lock(&g_engine.lock);
-  while (!g_engine.control_quit) {
-    ca_cond_timedwait(&g_engine.control_cond, &g_engine.lock, 10);
-    if (g_engine.control_quit) break;
-    if (g_engine.device_open) handle_pending_switch();
+  for (;;) {
+    int switch_active = 0;
+    ca_mutex_lock(&g_engine.lock);
+    if (g_engine.device_open) {
+      handle_pending_switch();
+      ca_player *main = main_player();
+      if (main && atomic_load(&main->switch_flag) && atomic_load(&main->state) == CA_PLAYER_PLAYING) {
+        switch_active = 1;
+      }
+    }
+    ca_mutex_unlock(&g_engine.lock);
+
     if (atomic_exchange(&g_engine.notify_rerouted, 0)) {
       ca__push_event(CA_EVENT_DEVICE_REROUTED, 0, 0, NULL, 0);
     }
     if (atomic_exchange(&g_engine.notify_stopped, 0)) {
       ca__push_event(CA_EVENT_DEVICE_LOST, 0, 0, NULL, 0);
     }
+
+    ca_mutex_lock(&g_engine.control_lock);
+    if (g_engine.control_quit) {
+      ca_mutex_unlock(&g_engine.control_lock);
+      break;
+    }
+    if (g_engine.control_woke ||
+        atomic_load(&g_engine.notify_rerouted) ||
+        atomic_load(&g_engine.notify_stopped)) {
+      g_engine.control_woke = 0;
+      ca_mutex_unlock(&g_engine.control_lock);
+      continue;
+    }
+    if (switch_active) {
+      ca_cond_timedwait(&g_engine.control_cond, &g_engine.control_lock, 10);
+    } else {
+      ca_cond_wait(&g_engine.control_cond, &g_engine.control_lock);
+    }
+    g_engine.control_woke = 0;
+    ca_mutex_unlock(&g_engine.control_lock);
   }
-  ca_mutex_unlock(&g_engine.lock);
 }
 
 /* ------------------------------------------------------------ lifecycle */
@@ -710,6 +757,7 @@ CA_API int ca_init(int32_t flags) {
   ca_mutex_init(&g_engine.lock);
   ca_mutex_init(&g_engine.event_lock);
   ca_mutex_init(&g_engine.render_lock);
+  ca_mutex_init(&g_engine.control_lock);
   ca_cond_init(&g_engine.control_cond);
   g_engine.flags = flags;
   g_engine.rng = 0x9e3779b9u;
@@ -741,10 +789,10 @@ CA_API int ca_init(int32_t flags) {
 CA_API void ca_shutdown(void) {
   if (!g_engine.initialized) return;
   if (g_engine.control_started) {
-    ca_mutex_lock(&g_engine.lock);
+    ca_mutex_lock(&g_engine.control_lock);
     g_engine.control_quit = 1;
     ca_cond_broadcast(&g_engine.control_cond);
-    ca_mutex_unlock(&g_engine.lock);
+    ca_mutex_unlock(&g_engine.control_lock);
     ca_thread_join(&g_engine.control);
   }
   ca_output_close();
@@ -756,6 +804,7 @@ CA_API void ca_shutdown(void) {
   free(g_engine.mix);
   free(g_engine.work);
   ca_cond_destroy(&g_engine.control_cond);
+  ca_mutex_destroy(&g_engine.control_lock);
   ca_mutex_destroy(&g_engine.event_lock);
   ca_mutex_destroy(&g_engine.render_lock);
   ca_mutex_destroy(&g_engine.lock);

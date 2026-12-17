@@ -6,6 +6,7 @@ import { getLevelerManager } from '../audio/LevelerManager'
 import { GaplessController } from '../audio/GaplessController'
 import { getExclusiveModeManager } from '../audio/ExclusiveModeManager'
 import { getPlaybackAnalysisService } from '../audio/PlaybackAnalysisService'
+import type { TrackLoudnessMeta } from '../db/repositories/PlaybackAnalysisRepo'
 import { getDeviceSyncService } from '../devices/DeviceSyncService'
 import { broadcast } from './events'
 import { getRepos } from '../db/repositories'
@@ -19,8 +20,8 @@ import type {
   FftMode,
   LevelerConfig,
   OutputPolicyPayload,
-  PlaybackCacheStats,
   PlaybackSource,
+  PlaybackTableBarsResult,
   StreamLoadResult,
   StreamInfoPayload,
   StreamLoadSource,
@@ -43,6 +44,7 @@ type StreamLoadResultLike = {
 
 let gapless: GaplessController | null = null
 let gaplessEnabled = true
+const VOLUME_OUTPUT_BROADCAST_MS = 60
 
 // After a gapless hand-over (manual or the native end-of-track advance) the
 // leveler state follows the new track. The EQ lives in the player and carries
@@ -54,8 +56,10 @@ function afterGaplessSwap(): void {
 // Leveler gain a queued track starts with, so its first sample already plays
 // at the right loudness (the hand-over happens natively, sample-accurately).
 function levelerGainForPath(path: string): number {
+  const cfg = getLevelerManager().getConfig()
+  if (!cfg.enabled) return 1
   const track = getRepos().tracks.getByPath(path)
-  return levelerGainLinear(getLevelerManager().getConfig(), resolveTrackLoudness(track))
+  return levelerGainLinear(cfg, resolveTrackLoudness(track))
 }
 
 function getGapless(): GaplessController {
@@ -116,24 +120,31 @@ function broadcastEqState(): void {
 // loudness (from a ReplayGain/R128 tag at import), and fall back to an estimate
 // derived from the cached playback analysis (RMS = peak − crest factor). Peak is
 // only available once the analysis has been computed, and feeds clip prevention.
-function resolveTrackLoudness(track: DbTrack | null | undefined): LevelerLoudness {
-  if (!track) return { trackLufs: null, peakDb: null }
+function resolveTrackLoudnessWithCacheStatus(track: DbTrack | null | undefined): {
+  loudness: LevelerLoudness
+  hasAnalysisRow: boolean
+} {
+  if (!track) return { loudness: { trackLufs: null, peakDb: null }, hasAnalysisRow: false }
   let trackLufs = track.r128_integrated_loudness ?? null
   let peakDb: number | null = null
   // Persistent analysis decodes a local path. Cloud tracks are played from a
   // RAM buffer and must never send their onedrive:// identity to that service.
-  if (track.provider === 'onedrive') return { trackLufs, peakDb }
-  let cached = null
+  if (track.provider === 'onedrive') return { loudness: { trackLufs, peakDb }, hasAnalysisRow: false }
+  let meta: TrackLoudnessMeta = { peakDb: null, drApprox: null, hasRow: false }
   try {
-    cached = getPlaybackAnalysisService().getCached(track.path, undefined, track.id)
+    meta = getPlaybackAnalysisService().getLoudnessMeta(track.path, undefined, track.id, track)
   } catch {
-    cached = null
+    meta = { peakDb: null, drApprox: null, hasRow: false }
   }
-  if (cached) {
-    peakDb = cached.peakDb
-    if (trackLufs == null) trackLufs = estimateLufsFromAnalysis(cached.peakDb, cached.drApprox)
+  if (meta.hasRow && meta.peakDb != null && meta.drApprox != null) {
+    peakDb = meta.peakDb
+    if (trackLufs == null) trackLufs = estimateLufsFromAnalysis(meta.peakDb, meta.drApprox)
   }
-  return { trackLufs, peakDb }
+  return { loudness: { trackLufs, peakDb }, hasAnalysisRow: meta.hasRow }
+}
+
+function resolveTrackLoudness(track: DbTrack | null | undefined): LevelerLoudness {
+  return resolveTrackLoudnessWithCacheStatus(track).loudness
 }
 
 function levelerStatePayload() {
@@ -149,36 +160,43 @@ function broadcastLevelerState(): void {
 // to the engine. When the leveler is on but the track has no loudness data yet
 // (untagged + not analyzed), kick off a background analysis and re-apply once it
 // lands, so the leveler "warms up" on first play and is instant thereafter.
-function applyLevelerForCurrentTrack(): void {
+function applyLevelerForCurrentTrack(knownTrack?: DbTrack | null): void {
   const engine = getAudioEngine()
   const leveler = getLevelerManager()
-  const path = engine.getCurrentPath()
-  const track = path ? getRepos().tracks.getByPath(path) : undefined
+  const cfg = leveler.getConfig()
 
-  leveler.setTrackLoudness(resolveTrackLoudness(track))
+  if (!cfg.enabled) {
+    leveler.clearTrackLoudness()
+    engine.setNormalizationGain(1)
+    broadcastLevelerState()
+    engine.broadcastOutputInfo()
+    return
+  }
+
+  const path = engine.getCurrentPath()
+  const track = path
+    ? (knownTrack && knownTrack.path === path ? knownTrack : getRepos().tracks.getByPath(path))
+    : undefined
+
+  const { loudness, hasAnalysisRow } = resolveTrackLoudnessWithCacheStatus(track)
+  leveler.setTrackLoudness(loudness)
   engine.setNormalizationGain(leveler.currentGainLinear())
   broadcastLevelerState()
   engine.broadcastOutputInfo()
 
-  const cfg = leveler.getConfig()
-  if (!cfg.enabled || !track || track.provider === 'onedrive' || track.r128_integrated_loudness != null) return
+  if (!track || track.provider === 'onedrive' || track.r128_integrated_loudness != null || hasAnalysisRow) return
 
   const playbackAnalysis = getPlaybackAnalysisService()
-  let alreadyCached = false
-  try {
-    alreadyCached = playbackAnalysis.getCached(track.path, undefined, track.id) != null
-  } catch {
-    alreadyCached = false
-  }
-  if (alreadyCached) return
-
   const targetPath = track.path
-  void playbackAnalysis.ensure(track.path, undefined, track.id).then(() => {
+  void playbackAnalysis.ensure(track.path, undefined, track.id, track).then(result => {
     if (engine.getCurrentPath() !== targetPath) return
+    if (!leveler.getConfig().enabled) return
     const fresh = getRepos().tracks.getByPath(targetPath)
-    leveler.setTrackLoudness(resolveTrackLoudness(fresh))
+    const trackLufs = fresh?.r128_integrated_loudness ?? estimateLufsFromAnalysis(result.peakDb, result.drApprox)
+    leveler.setTrackLoudness({ trackLufs, peakDb: result.peakDb })
     engine.setNormalizationGain(leveler.currentGainLinear())
     broadcastLevelerState()
+    engine.broadcastOutputInfo()
   }).catch(() => {
     /* decode failed — leave the track unleveled */
   })
@@ -209,6 +227,19 @@ function normalizeTrackId(trackId: unknown): number | null {
 
 function normalizeBuckets(buckets: unknown): number | undefined {
   return Number.isInteger(buckets) && (buckets as number) > 0 ? buckets as number : undefined
+}
+
+function toCompactTableBarsPayload(result: PlaybackTableBarsResult): PlaybackTableBarsResult {
+  if (result.values instanceof Uint8Array) {
+    return result.quantized ? result : { ...result, quantized: true }
+  }
+  const src = result.values
+  const quantized = new Uint8Array(src.length)
+  for (let i = 0; i < src.length; i++) {
+    const value = Math.max(0, Math.min(1, src[i] ?? 0))
+    quantized[i] = Math.round(value * 255)
+  }
+  return { ...result, values: quantized, quantized: true }
 }
 
 async function resolvePlaybackSource(value: unknown, channel: string): Promise<{
@@ -259,11 +290,34 @@ export function registerAudioChannel(): void {
   const eq = getEQManager()
   const leveler = getLevelerManager()
   const playbackAnalysis = getPlaybackAnalysisService()
+  playbackAnalysis.setOnCacheStatsChanged(stats => {
+    broadcast('audio:playback-cache-changed', stats)
+  })
   // Construct the exclusive-mode manager eagerly so it wires its
   // setOnDeviceChanged callback into the engine before any IPC arrives.
   // Otherwise the first device switch could fire before the manager exists,
   // missing a hog-transfer opportunity.
   getExclusiveModeManager()
+
+  let volumeBroadcastTimer: NodeJS.Timeout | null = null
+  let lastVolumeBroadcastAt = 0
+  const scheduleVolumeOutputBroadcast = (): void => {
+    const now = Date.now()
+    const elapsed = now - lastVolumeBroadcastAt
+    if (elapsed >= VOLUME_OUTPUT_BROADCAST_MS && !volumeBroadcastTimer) {
+      lastVolumeBroadcastAt = now
+      engine.broadcastOutputInfo()
+      return
+    }
+    if (volumeBroadcastTimer) return
+    const delay = Math.max(1, VOLUME_OUTPUT_BROADCAST_MS - elapsed)
+    volumeBroadcastTimer = setTimeout(() => {
+      volumeBroadcastTimer = null
+      lastVolumeBroadcastAt = Date.now()
+      engine.broadcastOutputInfo()
+    }, delay)
+    volumeBroadcastTimer.unref?.()
+  }
 
   ipcMain.handle('audio:load', async (event, payload: unknown) => {
     const source = await resolvePlaybackSource(payload, 'audio:load')
@@ -276,7 +330,7 @@ export function registerAudioChannel(): void {
         cloudRef: cloud?.cloudRef,
         cloudSizeBytes: cloud?.cloudSizeBytes ?? null,
       })
-      applyLevelerForCurrentTrack()
+      applyLevelerForCurrentTrack(source.track)
       if (loadResult.source === 'file') promoteCurrentFileStreamToMemory(source.path, source.duration)
       return serializeStreamLoadResult(loadResult)
     }, BrowserWindow.fromWebContents(event.sender) ?? undefined)
@@ -287,8 +341,8 @@ export function registerAudioChannel(): void {
   ipcMain.handle('audio:stop', () => engine.stop())
   ipcMain.handle('audio:seek', (_, payload: { positionSec: number }) => engine.seek(payload.positionSec))
   ipcMain.handle('audio:setVolume', (_, payload: { value: number }) => {
-    engine.setVolume(payload.value)
-    engine.broadcastOutputInfo()
+    if (!engine.setVolume(payload.value)) return
+    scheduleVolumeOutputBroadcast()
   })
   ipcMain.handle('audio:setFftMode', (event, payload: { mode: FftMode }) => {
     const mode = normalizeFftMode(payload?.mode)
@@ -296,20 +350,13 @@ export function registerAudioChannel(): void {
   })
   ipcMain.handle('audio:setMeterEnabled', (_, payload: { enabled: boolean }) =>
     engine.setMeterEnabled(Boolean(payload?.enabled)))
-  const broadcastPlaybackCacheStats = (): PlaybackCacheStats => {
-    const stats = playbackAnalysis.stats()
-    broadcast('audio:playback-cache-changed', stats)
-    return stats
-  }
 
   ipcMain.handle('audio:getWaveform', async (event, payload: { source?: unknown; buckets?: number }) => {
     const source = await resolvePlaybackSource(payload?.source, 'audio:getWaveform')
     if (source.track?.provider === 'onedrive') throw new Error('Waveform analysis is unavailable for cloud tracks')
-    const result = await withLocalTrackRead(source, () => playbackAnalysis.ensure(
-      source.path, normalizeBuckets(payload?.buckets), source.trackId,
+    return withLocalTrackRead(source, () => playbackAnalysis.ensure(
+      source.path, normalizeBuckets(payload?.buckets), source.trackId, source.track,
     ), BrowserWindow.fromWebContents(event.sender) ?? undefined)
-    broadcastPlaybackCacheStats()
-    return result
   })
   ipcMain.handle('audio:getCachedAnalysis', async (_, payload: { source?: unknown; buckets?: number }) => {
     const source = await resolvePlaybackSource(payload?.source, 'audio:getCachedAnalysis')
@@ -318,30 +365,28 @@ export function registerAudioChannel(): void {
       source.path,
       normalizeBuckets(payload?.buckets),
       source.trackId,
+      source.track,
     )
   })
   ipcMain.handle('audio:ensurePlaybackAnalysis', async (event, payload: { source?: unknown; buckets?: number }) => {
     const source = await resolvePlaybackSource(payload?.source, 'audio:ensurePlaybackAnalysis')
     if (source.track?.provider === 'onedrive') throw new Error('Playback analysis is unavailable for cloud tracks')
-    const result = await withLocalTrackRead(source, () => playbackAnalysis.ensure(
-      source.path, normalizeBuckets(payload?.buckets), source.trackId,
+    return withLocalTrackRead(source, () => playbackAnalysis.ensure(
+      source.path, normalizeBuckets(payload?.buckets), source.trackId, source.track,
     ), BrowserWindow.fromWebContents(event.sender) ?? undefined)
-    broadcastPlaybackCacheStats()
-    return result
   })
   ipcMain.handle('audio:getCachedTableBars', async (_, payload: { source?: unknown }) => {
     const source = await resolvePlaybackSource(payload?.source, 'audio:getCachedTableBars')
     if (source.track?.provider === 'onedrive') return null
-    return playbackAnalysis.getCachedTableBars(source.path, source.trackId)
+    return playbackAnalysis.getCachedTableBars(source.path, source.trackId, source.track)
   })
   ipcMain.handle('audio:ensureTableBars', async (event, payload: { source?: unknown }) => {
     const source = await resolvePlaybackSource(payload?.source, 'audio:ensureTableBars')
     if (source.track?.provider === 'onedrive') throw new Error('Playback analysis is unavailable for cloud tracks')
     const result = await withLocalTrackRead(source, () => playbackAnalysis.ensureTableBars(
-      source.path, source.trackId,
+      source.path, source.trackId, source.track,
     ), BrowserWindow.fromWebContents(event.sender) ?? undefined)
-    broadcastPlaybackCacheStats()
-    return result
+    return toCompactTableBarsPayload(result)
   })
   ipcMain.handle('audio:playbackCache:stats', () => playbackAnalysis.stats())
   ipcMain.handle('audio:playbackCache:setLimit', (_, payload: { maxBytes: number }) => {
@@ -380,18 +425,22 @@ export function registerAudioChannel(): void {
     const result = await engine.promoteCurrentToMemory()
     return serializeStreamLoadResult(result)
   })
-  ipcMain.handle('audio:getStatus', () => ({
-    status: engine.getStatus(),
-    positionSec: engine.getPosition(),
-    streamInfo: serializeStreamInfo(engine.getStreamInfo()),
-    streamSource: engine.getCurrentStreamSource(),
-    bufferedBytes: engine.getCurrentStreamLoadResult().bufferedBytes,
-    totalBytes: engine.getCurrentStreamLoadResult().totalBytes,
-    bufferedSec: engine.getCurrentStreamLoadResult().bufferedSec,
-    bufferComplete: engine.getCurrentStreamLoadResult().bufferComplete,
-    volume: engine.getVolume(),
-    currentPath: engine.getCurrentPath(),
-  }))
+  ipcMain.handle('audio:getStatus', () => {
+    const snapshot = engine.getStatusSnapshot()
+    const loadResult = engine.getCurrentStreamLoadResult()
+    return {
+      status: snapshot.status,
+      positionSec: snapshot.positionSec,
+      streamInfo: serializeStreamInfo(engine.getStreamInfo()),
+      streamSource: engine.getCurrentStreamSource(),
+      bufferedBytes: loadResult.bufferedBytes,
+      totalBytes: loadResult.totalBytes,
+      bufferedSec: loadResult.bufferedSec,
+      bufferComplete: loadResult.bufferComplete,
+      volume: engine.getVolume(),
+      currentPath: engine.getCurrentPath(),
+    }
+  })
 
   const decorate = (device: AudioOutputDevice): AudioOutputDevice => ({
     ...device,

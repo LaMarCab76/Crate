@@ -40,6 +40,27 @@ CA_API ca_fft *ca_fft_create(void) {
   return fft;
 }
 
+int ca__fft_run_windowed(ca_fft *fft, int count, float *out) {
+  if (count > CA_FFT_SIZE) count = CA_FFT_SIZE;
+  if (count < CA_FFT_SIZE) {
+    memset(fft->input + count, 0, sizeof(float) * (size_t)(CA_FFT_SIZE - count));
+  }
+  fft->fn(fft->tx, fft->output, fft->input, sizeof(float));
+  float scale = CA_FFT_OUTPUT_SCALE / (float)count;
+  float dc_scale = CA_FFT_DC_SCALE / (float)count;
+  {
+    float re = fft->output[0].re;
+    float im = fft->output[0].im;
+    out[0] = sqrtf(re * re + im * im) * dc_scale;
+  }
+  for (int k = 1; k < CA_FFT_BINS; k++) {
+    float re = fft->output[k].re;
+    float im = fft->output[k].im;
+    out[k] = sqrtf(re * re + im * im) * scale;
+  }
+  return CA_OK;
+}
+
 int ca__fft_run_mono(ca_fft *fft, int count, float *out) {
   if (count >= CA_FFT_SIZE) {
     count = CA_FFT_SIZE;
@@ -48,21 +69,16 @@ int ca__fft_run_mono(ca_fft *fft, int count, float *out) {
     /* BASS stretches its 2048-point window over the remaining samples; a
      * floor lookup reproduces it closely (exactly for powers of two). */
     for (int i = 0; i < count; i++) fft->input[i] *= fft->window[(int)(((int64_t)i * CA_FFT_SIZE) / count)];
-    memset(fft->input + count, 0, sizeof(float) * (size_t)(CA_FFT_SIZE - count));
   }
-  fft->fn(fft->tx, fft->output, fft->input, sizeof(float));
-  float scale = CA_FFT_OUTPUT_SCALE / (float)count;
-  float dc_scale = CA_FFT_DC_SCALE / (float)count;
-  for (int k = 0; k < CA_FFT_BINS; k++) {
-    float re = fft->output[k].re;
-    float im = fft->output[k].im;
-    out[k] = sqrtf(re * re + im * im) * (k == 0 ? dc_scale : scale);
-  }
-  return CA_OK;
+  return ca__fft_run_windowed(fft, count, out);
 }
 
 float *ca__fft_input(ca_fft *fft) {
   return fft->input;
+}
+
+const float *ca__fft_window(const ca_fft *fft) {
+  return fft->window;
 }
 
 CA_API int ca_fft_run(ca_fft *fft, const float *frames, int32_t frame_count, int32_t channels, float *out) {
@@ -70,18 +86,42 @@ CA_API int ca_fft_run(ca_fft *fft, const float *frames, int32_t frame_count, int
     return ca__fail(CA_ERR_INVALID_ARG, "ca_fft_run: invalid arguments");
   }
   int count = frame_count > CA_FFT_SIZE ? CA_FFT_SIZE : frame_count;
-  if (channels == 1) {
-    memcpy(fft->input, frames, sizeof(float) * (size_t)count);
+  float *restrict dst = fft->input;
+  const float *restrict win = fft->window;
+  if (count == CA_FFT_SIZE) {
+    if (channels == 2) {
+      for (int i = 0; i < CA_FFT_SIZE; i++) {
+        dst[i] = ((frames[i * 2] + frames[i * 2 + 1]) * 0.5f) * win[i];
+      }
+    } else if (channels == 1) {
+      for (int i = 0; i < CA_FFT_SIZE; i++) dst[i] = frames[i] * win[i];
+    } else {
+      float inv = 1.0f / (float)channels;
+      for (int i = 0; i < CA_FFT_SIZE; i++) {
+        float sum = 0.0f;
+        const float *frame = frames + (size_t)i * (size_t)channels;
+        for (int c = 0; c < channels; c++) sum += frame[c];
+        dst[i] = (sum * inv) * win[i];
+      }
+    }
   } else {
     float inv = 1.0f / (float)channels;
     for (int i = 0; i < count; i++) {
-      float sum = 0.0f;
-      const float *frame = frames + (size_t)i * (size_t)channels;
-      for (int c = 0; c < channels; c++) sum += frame[c];
-      fft->input[i] = sum * inv;
+      float mono;
+      if (channels == 2) {
+        mono = (frames[i * 2] + frames[i * 2 + 1]) * 0.5f;
+      } else if (channels == 1) {
+        mono = frames[i];
+      } else {
+        float sum = 0.0f;
+        const float *frame = frames + (size_t)i * (size_t)channels;
+        for (int c = 0; c < channels; c++) sum += frame[c];
+        mono = sum * inv;
+      }
+      dst[i] = mono * win[(int)(((int64_t)i * CA_FFT_SIZE) / count)];
     }
   }
-  return ca__fft_run_mono(fft, count, out);
+  return ca__fft_run_windowed(fft, count, out);
 }
 
 CA_API void ca_fft_destroy(ca_fft *fft) {

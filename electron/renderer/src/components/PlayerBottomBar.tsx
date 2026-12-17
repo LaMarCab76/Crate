@@ -18,6 +18,7 @@ import { Icon } from './Icon'
 import { trackMenuHeader } from './MediaActions'
 import { SpectrumVisualizer } from './SpectrumVisualizer'
 import { TrackLoadingOverlay } from './TrackLoadingOverlay'
+import { QueueRemainingTime, useThrottledVolumeControl } from './PlaybackProgress'
 import { fmtTime, formatPlaybackTimePair, splitArtist, titleWithFeatured } from '@renderer/utils/format'
 import {
   toggleTrackFavorite,
@@ -127,14 +128,9 @@ export function PlayerBottomBar({
   const status = usePlaybackStore(s => s.status)
   const streamSource = usePlaybackStore(s => s.streamSource)
   const streamSourceState = usePlaybackStore(s => s.streamSourceState)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
-  const volume = usePlaybackStore(s => s.volume)
   const togglePlay = useQueueStore(s => s.togglePlay)
-  const seek = useQueueStore(s => s.seek)
   const next = useQueueStore(s => s.next)
   const previous = useQueueStore(s => s.previous)
-  const setVolume = useQueueStore(s => s.setVolume)
   const isTrackTransitioning = useQueueStore(s => s.isTrackTransitioning)
   const shuffle = useQueueStore(s => s.shuffle)
   const repeat = useQueueStore(s => s.repeat)
@@ -295,27 +291,16 @@ export function PlayerBottomBar({
     return dock ? isolateShellBackground(dock) : undefined
   }, [sheetVisible])
 
-  const totalQueueRemainingSec =
-    Math.max(0, durationSec - positionSec) + queueNext.reduce((sum, item) => sum + item.d, 0)
-  const totalQueueRemainingText = useMemo(() => {
-    const total = Math.max(0, Math.floor(totalQueueRemainingSec))
-    const hh = Math.floor(total / 3600)
-    const mm = Math.floor((total % 3600) / 60)
-    const ss = total % 60
-    if (hh > 0) return `${hh}:${mm.toString().padStart(2, '0')}:${ss.toString().padStart(2, '0')}`
-    return `${mm}:${ss.toString().padStart(2, '0')}`
-  }, [totalQueueRemainingSec])
+  const upcomingQueueDurationSec = useMemo(
+    () => (sheetVisible ? queueNext.reduce((sum, item) => sum + item.d, 0) : 0),
+    [sheetVisible, queueNext],
+  )
 
   if (!track) return null
 
   const { primary: artistPrimary, featured: artistFeatured } = splitArtist(track.artist)
   const barTitle = titleWithFeatured(track.t, artistFeatured)
   const playing = status === 'playing'
-  const progress = durationSec > 0 ? positionSec / durationSec : 0
-  const displayProgress = dragProgress ?? progress
-  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
-  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
-  const progressPct = `${displayProgress * 100}%`
   const canOpenAlbum = album != null && onOpenAlbum != null && !album.id.startsWith('a-unresolved-')
   const canOpenArtist = artist != null && onOpenArtist != null
   const showFallbackBadge = streamSource === 'file' && streamSourceState === 'promoting'
@@ -334,65 +319,6 @@ export function PlayerBottomBar({
     if (!canOpenArtist) return
     closeSheet()
     onOpenArtist?.(artist)
-  }
-
-  const onProgressMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if (durationSec <= 0) return
-    const rect = e.currentTarget.getBoundingClientRect()
-
-    const clamp = (clientX: number) =>
-      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-
-    setDragProgress(clamp(e.clientX))
-
-    const onMove = (ev: globalThis.MouseEvent) => setDragProgress(clamp(ev.clientX))
-
-    const onUp = (ev: globalThis.MouseEvent) => {
-      void seek(clamp(ev.clientX) * durationSec)
-      setDragProgress(null)
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
-  }
-
-  const onProgressKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-    event.preventDefault()
-    void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
-  }
-
-  const progressSliderProps = {
-    role: 'slider',
-    tabIndex: 0,
-    'aria-label': 'Posición de reproducción',
-    'aria-valuemin': 0,
-    'aria-valuemax': Math.max(0, durationSec),
-    'aria-valuenow': Math.max(0, displayPositionSec),
-    'aria-valuetext': displayTimes.elapsedText,
-    onMouseDown: onProgressMouseDown,
-    onKeyDown: onProgressKeyDown,
-  } as const
-
-  const onVolumeMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-
-    const clamp = (clientX: number) =>
-      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-
-    void setVolume(clamp(e.clientX))
-
-    const onMove = (ev: globalThis.MouseEvent) => void setVolume(clamp(ev.clientX))
-
-    const onUp = () => {
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
   }
 
   const loadOutputDevices = async () => {
@@ -595,11 +521,7 @@ export function PlayerBottomBar({
               </button>
             </div>
 
-            <div className="pb-island-progress" {...progressSliderProps}>
-              <div className="line">
-                <div className="fill" style={{ width: progressPct }} />
-              </div>
-            </div>
+            <IslandCompactProgress dragProgress={dragProgress} onDragProgressChange={setDragProgress} />
           </div>
 
           <div
@@ -732,17 +654,7 @@ export function PlayerBottomBar({
                         )}
                       </div>
 
-                      <div className="pb-sheet-progress">
-                        <div className="pb-sheet-seek" {...progressSliderProps}>
-                          <div className="track">
-                            <div className="fill" style={{ width: progressPct }} />
-                          </div>
-                        </div>
-                        <div className="pb-sheet-times" aria-hidden="true">
-                          <span>{displayTimes.elapsedText}</span>
-                          <span>-{displayTimes.remainingText}</span>
-                        </div>
-                      </div>
+                      <SheetProgress dragProgress={dragProgress} onDragProgressChange={setDragProgress} />
 
                       <div className="pb-sheet-transport">
                         <button
@@ -776,28 +688,7 @@ export function PlayerBottomBar({
                       </div>
 
                       <div className="pb-sheet-volume">
-                        <span className="ic"><Icon name={volume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
-                        <div
-                          className="pb-sheet-vol"
-                          onMouseDown={onVolumeMouseDown}
-                          onKeyDown={event => {
-                            if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(event.key)) return
-                            event.preventDefault()
-                            const direction = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 0.05 : -0.05
-                            void setVolume(Math.max(0, Math.min(1, volume + direction)))
-                          }}
-                          role="slider"
-                          tabIndex={0}
-                          aria-label="Volumen"
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={Math.round(volume * 100)}
-                          aria-valuetext={`${Math.round(volume * 100)}%`}
-                        >
-                          <div className="track">
-                            <div className="fill" style={{ width: `${volume * 100}%` }} />
-                          </div>
-                        </div>
+                        <SheetVolumeSlider />
                         <div className="output-device-control" ref={deviceMenuRef}>
                           <button
                             type="button"
@@ -857,7 +748,11 @@ export function PlayerBottomBar({
                     <div className="pb-sheet-queue" role="tabpanel" aria-label="Up Next">
                       <div className="pb-sheet-queue-head">
                         <div className="pb-sheet-queue-from">Playing from · {displayAlbum?.title ?? track.albumTitle ?? '—'}</div>
-                        <div className="pb-sheet-queue-remaining">{totalQueueRemainingText} remaining</div>
+                        <QueueRemainingTime
+                          upcomingDurationSec={upcomingQueueDurationSec}
+                          active={sheetVisible && sheetTab === 'next'}
+                          className="pb-sheet-queue-remaining"
+                        />
                       </div>
                       <div className="pb-sheet-queue-list">
                         {sheetQueue.length === 0 && <div className="pb-sheet-queue-note">Queue is empty</div>}
@@ -882,10 +777,7 @@ export function PlayerBottomBar({
           </div>
         </div>
 
-        <div className="pb-island-times" aria-hidden="true">
-          <span>{displayTimes.elapsedText}</span>
-          <span>-{displayTimes.remainingText}</span>
-        </div>
+        <IslandTimes dragProgress={dragProgress} />
       </div>
 
       {/* The queue menu escapes the island: its backdrop-filter and transform
@@ -917,6 +809,143 @@ export function PlayerBottomBar({
         </>,
         document.body,
       )}
+    </>
+  )
+}
+
+function useBottomBarProgressSlider(
+  dragProgress: number | null,
+  onDragProgressChange: (next: number | null) => void,
+) {
+  const positionSec = usePlaybackStore(s => s.positionSec)
+  const durationSec = usePlaybackStore(s => s.durationSec)
+  const seek = useQueueStore(s => s.seek)
+
+  const progress = durationSec > 0 ? positionSec / durationSec : 0
+  const displayProgress = dragProgress ?? progress
+  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
+  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
+  const progressPct = `${displayProgress * 100}%`
+
+  const onProgressMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (durationSec <= 0) return
+    const rect = e.currentTarget.getBoundingClientRect()
+
+    const clamp = (clientX: number) =>
+      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+
+    onDragProgressChange(clamp(e.clientX))
+
+    const onMove = (ev: globalThis.MouseEvent) => onDragProgressChange(clamp(ev.clientX))
+
+    const onUp = (ev: globalThis.MouseEvent) => {
+      void seek(clamp(ev.clientX) * durationSec)
+      onDragProgressChange(null)
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+    }
+
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  const onProgressKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
+  }
+
+  const sliderProps = {
+    role: 'slider',
+    tabIndex: 0,
+    'aria-label': 'Posición de reproducción',
+    'aria-valuemin': 0,
+    'aria-valuemax': Math.max(0, durationSec),
+    'aria-valuenow': Math.max(0, displayPositionSec),
+    'aria-valuetext': displayTimes.elapsedText,
+    onMouseDown: onProgressMouseDown,
+    onKeyDown: onProgressKeyDown,
+  } as const
+
+  return { displayTimes, progressPct, sliderProps }
+}
+
+function IslandCompactProgress({
+  dragProgress,
+  onDragProgressChange,
+}: {
+  dragProgress: number | null
+  onDragProgressChange: (next: number | null) => void
+}) {
+  const { progressPct, sliderProps } = useBottomBarProgressSlider(dragProgress, onDragProgressChange)
+  return (
+    <div className="pb-island-progress" {...sliderProps}>
+      <div className="line">
+        <div className="fill" style={{ width: progressPct }} />
+      </div>
+    </div>
+  )
+}
+
+function SheetProgress({
+  dragProgress,
+  onDragProgressChange,
+}: {
+  dragProgress: number | null
+  onDragProgressChange: (next: number | null) => void
+}) {
+  const { displayTimes, progressPct, sliderProps } = useBottomBarProgressSlider(dragProgress, onDragProgressChange)
+  return (
+    <div className="pb-sheet-progress">
+      <div className="pb-sheet-seek" {...sliderProps}>
+        <div className="track">
+          <div className="fill" style={{ width: progressPct }} />
+        </div>
+      </div>
+      <div className="pb-sheet-times" aria-hidden="true">
+        <span>{displayTimes.elapsedText}</span>
+        <span>-{displayTimes.remainingText}</span>
+      </div>
+    </div>
+  )
+}
+
+function IslandTimes({ dragProgress }: { dragProgress: number | null }) {
+  const wholePositionSec = usePlaybackStore(s => Math.floor(Math.max(0, s.positionSec)))
+  const durationSec = usePlaybackStore(s => s.durationSec)
+  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : wholePositionSec
+  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
+
+  return (
+    <div className="pb-island-times" aria-hidden="true">
+      <span>{displayTimes.elapsedText}</span>
+      <span>-{displayTimes.remainingText}</span>
+    </div>
+  )
+}
+
+function SheetVolumeSlider() {
+  const { displayVolume, onMouseDown, onKeyDown } = useThrottledVolumeControl()
+
+  return (
+    <>
+      <span className="ic"><Icon name={displayVolume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
+      <div
+        className="pb-sheet-vol"
+        onMouseDown={onMouseDown}
+        onKeyDown={onKeyDown}
+        role="slider"
+        tabIndex={0}
+        aria-label="Volumen"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(displayVolume * 100)}
+        aria-valuetext={`${Math.round(displayVolume * 100)}%`}
+      >
+        <div className="track">
+          <div className="fill" style={{ width: `${displayVolume * 100}%` }} />
+        </div>
+      </div>
     </>
   )
 }

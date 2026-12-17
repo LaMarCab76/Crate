@@ -1,6 +1,9 @@
 import { parseBuffer } from 'music-metadata'
 
+export const CLOUD_METADATA_INITIAL_PREFIX_BYTES = 256 * 1024
 export const CLOUD_METADATA_PREFIX_BYTES = 2 * 1024 * 1024
+export const CLOUD_METADATA_ENRICH_CONCURRENCY = 4
+export const CLOUD_METADATA_UPDATE_BATCH_SIZE = 16
 
 export interface CloudTechnicalTrack {
   id: number
@@ -37,6 +40,12 @@ export interface CloudTechnicalMetadataPatch {
   bitDepth?: number
   channels?: number
   duration?: number
+}
+
+export interface CloudTechnicalMetadataUpdate {
+  track: CloudTechnicalTrack
+  patch: CloudTechnicalMetadataPatch
+  fetchedEtag: string | null | undefined
 }
 
 function finiteInRange(value: unknown, minimum: number, maximum: number): number | undefined {
@@ -115,6 +124,25 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
 
+function needsLargerPrefix(
+  track: CloudTechnicalTrack,
+  patch: CloudTechnicalMetadataPatch | null,
+  fetchedBytes: number,
+  totalFileSize: number | null,
+  initialPrefixBytes: number,
+  maxPrefixBytes: number,
+): boolean {
+  if (maxPrefixBytes <= initialPrefixBytes) return false
+  if (fetchedBytes < initialPrefixBytes) return false
+  if (totalFileSize != null && fetchedBytes >= totalFileSize) return false
+  if (patch === null) return true
+  return (
+    (track.codec == null && patch.codec === undefined) ||
+    (track.sample_rate == null && patch.sampleRate === undefined) ||
+    (track.channels == null && patch.channels === undefined)
+  )
+}
+
 export async function enrichCloudTechnicalTracks(
   tracks: readonly CloudTechnicalTrack[],
   deps: {
@@ -124,46 +152,153 @@ export async function enrichCloudTechnicalTracks(
       maxBytes: number,
       signal: AbortSignal,
     ) => Promise<{ buffer: Buffer; size?: number; etag?: string | null }>
-    update: (
+    update?: (
       track: CloudTechnicalTrack,
       patch: CloudTechnicalMetadataPatch,
       fetchedEtag: string | null | undefined,
     ) => boolean | void | Promise<boolean | void>
+    updateBatch?: (
+      updates: readonly CloudTechnicalMetadataUpdate[],
+    ) => number | Promise<number>
     parse?: typeof readTechnicalMetadataFromPrefix
     onTrackError?: (track: CloudTechnicalTrack, error: unknown) => void
     yield?: () => Promise<void>
+    concurrency?: number
+    initialPrefixBytes?: number
+    maxPrefixBytes?: number
+    batchSize?: number
   },
   signal: AbortSignal,
 ): Promise<number> {
-  let enriched = 0
+  signal.throwIfAborted()
+  const eligible = tracks.filter(
+    track => track.provider === 'onedrive' && Boolean(track.drive_id) && Boolean(track.item_id),
+  )
+  if (eligible.length === 0) return 0
+
   const parse = deps.parse ?? readTechnicalMetadataFromPrefix
   const yieldToLoop = deps.yield ?? (() => new Promise<void>(resolve => setImmediate(resolve)))
+  const concurrency = Math.max(
+    1,
+    Math.min(eligible.length, Math.floor(deps.concurrency ?? CLOUD_METADATA_ENRICH_CONCURRENCY)),
+  )
+  const maxPrefixBytes = Math.max(1, Math.floor(deps.maxPrefixBytes ?? CLOUD_METADATA_PREFIX_BYTES))
+  const initialPrefixBytes = Math.max(
+    1,
+    Math.min(maxPrefixBytes, Math.floor(deps.initialPrefixBytes ?? CLOUD_METADATA_INITIAL_PREFIX_BYTES)),
+  )
+  const batchSize = Math.max(1, Math.floor(deps.batchSize ?? CLOUD_METADATA_UPDATE_BATCH_SIZE))
 
-  for (const track of tracks) {
+  let enriched = 0
+  let nextIndex = 0
+  let abortError: unknown = null
+  const pendingUpdates: CloudTechnicalMetadataUpdate[] = []
+  let flushChain: Promise<void> = Promise.resolve()
+
+  const flushPendingUpdates = (): Promise<void> => {
+    if (!deps.updateBatch || pendingUpdates.length === 0) return flushChain
+    const batch = pendingUpdates.splice(0, pendingUpdates.length)
+    flushChain = flushChain.then(async () => {
+      if (signal.aborted || abortError !== null) return
+      enriched += await deps.updateBatch!(batch)
+    })
+    return flushChain
+  }
+
+  const processTrack = async (track: CloudTechnicalTrack): Promise<void> => {
     signal.throwIfAborted()
-    if (track.provider !== 'onedrive' || !track.drive_id || !track.item_id) continue
+    const driveId = track.drive_id!
+    const itemId = track.item_id!
+
+    let fetched = await deps.fetchPrefix(driveId, itemId, initialPrefixBytes, signal)
+    signal.throwIfAborted()
+    if (fetched.etag !== undefined && fetched.etag !== track.etag) return
+
+    let patch: CloudTechnicalMetadataPatch | null = null
+    let parseError: unknown = null
     try {
-      const fetched = await deps.fetchPrefix(
-        track.drive_id,
-        track.item_id,
-        CLOUD_METADATA_PREFIX_BYTES,
-        signal,
-      )
-      signal.throwIfAborted()
-      if (fetched.etag !== undefined && fetched.etag !== track.etag) continue
       const parsed = await parse(fetched.buffer, {
         filename: track.filename,
         fileSize: fetched.size ?? track.file_size,
       })
       signal.throwIfAborted()
-      const patch = confidentTechnicalPatch(track, parsed)
-      const changed = await deps.update(track, patch, fetched.etag)
-      if (changed !== false) enriched += 1
+      patch = confidentTechnicalPatch(track, parsed)
     } catch (error) {
       if (signal.aborted || isAbortError(error)) throw error
-      deps.onTrackError?.(track, error)
+      parseError = error
     }
-    await yieldToLoop()
+
+    if (
+      needsLargerPrefix(
+        track,
+        patch,
+        fetched.buffer.byteLength,
+        fetched.size ?? track.file_size,
+        initialPrefixBytes,
+        maxPrefixBytes,
+      )
+    ) {
+      signal.throwIfAborted()
+      const fallbackFetched = await deps.fetchPrefix(driveId, itemId, maxPrefixBytes, signal)
+      signal.throwIfAborted()
+      if (fallbackFetched.etag !== undefined && fallbackFetched.etag !== track.etag) return
+      const fallbackParsed = await parse(fallbackFetched.buffer, {
+        filename: track.filename,
+        fileSize: fallbackFetched.size ?? track.file_size,
+      })
+      signal.throwIfAborted()
+      fetched = fallbackFetched
+      patch = confidentTechnicalPatch(track, fallbackParsed)
+      parseError = null
+    }
+
+    if (parseError !== null || patch === null) {
+      throw parseError ?? new Error('Unable to parse technical metadata')
+    }
+
+    signal.throwIfAborted()
+    if (deps.updateBatch) {
+      pendingUpdates.push({ track, patch, fetchedEtag: fetched.etag })
+      if (pendingUpdates.length >= batchSize) {
+        await flushPendingUpdates()
+      }
+    } else if (deps.update) {
+      const changed = await deps.update(track, patch, fetched.etag)
+      if (changed !== false) enriched += 1
+    }
   }
+
+  const worker = async (): Promise<void> => {
+    while (abortError === null) {
+      if (signal.aborted) {
+        try {
+          signal.throwIfAborted()
+        } catch (error) {
+          abortError ??= error
+        }
+        return
+      }
+      const index = nextIndex
+      if (index >= eligible.length) return
+      nextIndex += 1
+      const track = eligible[index]
+      try {
+        await processTrack(track)
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) {
+          abortError ??= error
+          return
+        }
+        deps.onTrackError?.(track, error)
+      }
+      await yieldToLoop()
+    }
+  }
+
+  await Promise.allSettled(Array.from({ length: concurrency }, () => worker()))
+  if (abortError !== null) throw abortError
+  signal.throwIfAborted()
+  await flushPendingUpdates()
+  await flushChain
   return enriched
 }

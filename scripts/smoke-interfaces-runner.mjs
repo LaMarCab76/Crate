@@ -84,6 +84,49 @@ async function design(base) {
   await until(async () => (await selection()).activeId === `crate-${base}`, `${base} selected`)
 }
 
+async function checkInterfaceBackgrounds() {
+  // Exercise the palette inputs published by App for a colorful album. The
+  // original silent-WAV fixture has no artwork and hid this regression.
+  const palette = {
+    '--bg-tint': '#3189ca', '--bg-pal-0': '#2497d5', '--bg-pal-1': '#605995', '--bg-pal-2': '#e12e31',
+    '--gl-p0': '#697d8c', '--gl-p1': '#605995', '--gl-p2': '#e12e31',
+    '--np-tint': '#3189ca', '--np-pal-0': '#2497d5', '--np-pal-1': '#605995', '--np-pal-2': '#e12e31',
+  }
+  const previous = await js(`(() => { const root=document.documentElement;const previous={};for(const [key,value] of Object.entries(${JSON.stringify(palette)})){previous[key]=root.style.getPropertyValue(key);root.style.setProperty(key,value)}return previous })()`)
+  try {
+    const surfaces = {}
+    for (const theme of ['Dark', 'Light']) {
+      await click(theme, '[role="button"]')
+      await until(() => js(`document.body.classList.contains('theme-light') === ${theme === 'Light'}`), `${theme} background comparison`)
+      surfaces[theme] = {}
+      for (const base of ['classic', 'glass']) {
+        if ((await selection()).activeId !== `crate-${base}`) await design(base)
+        await sleep(1000)
+        surfaces[theme][base] = await js(`(() => {
+          const surface=(element,pseudo)=>{const style=getComputedStyle(element,pseudo);return {backgroundColor:style.backgroundColor,backgroundImage:style.backgroundImage,color:style.color,backdropFilter:style.backdropFilter,filter:style.filter}};
+          const windowElement=document.querySelector('.window');const wash=getComputedStyle(windowElement,'::before');
+          return {window:surface(windowElement),wash:{display:wash.display,color:wash.backgroundColor,opacity:wash.opacity},sidebar:surface(document.querySelector('.sidebar')),player:surface(document.querySelector('.player-pane')),dock:surface(document.querySelector('.np-dock-lateral'))}
+        })()`)
+        await js(`document.querySelector('.if-manager').scrollIntoView({block:'start'})`)
+        await capture(`background-${theme.toLowerCase()}-${base}`)
+        await click('Collapse to bottom player', '[aria-label="Collapse to bottom player"]')
+        const bottomSelector = base === 'classic' ? '.player-bottom-shell' : '.pb-island'
+        await until(() => js(`Boolean(document.querySelector(${JSON.stringify(bottomSelector)})) && !document.querySelector('.player-pane')`), `${base} bottom player`)
+        surfaces[theme][base].bottom = await js(`(() => { const style=getComputedStyle(document.querySelector(${JSON.stringify(bottomSelector)}));return {backgroundColor:style.backgroundColor,backgroundImage:style.backgroundImage,color:style.color} })()`)
+        await capture(`background-${theme.toLowerCase()}-${base}-bottom`)
+        await click('Show Player Panel', '[aria-label="Show Player Panel"]')
+        await until(() => js(`Boolean(document.querySelector('.player-pane-open'))`), `${base} player panel restored`)
+      }
+      assert.deepEqual(surfaces[theme].classic, surfaces[theme].glass, `${theme}: switching the layout must preserve the window, sidebar and player backgrounds`)
+    }
+    writeFileSync(join(evidence, 'backgrounds.json'), JSON.stringify(surfaces, null, 2))
+    pass('Colorful album palettes preserve the same backgrounds in Classic and Glass, dark and light')
+  } finally {
+    await js(`(() => {const root=document.documentElement;for(const [key,value] of Object.entries(${JSON.stringify(previous)})){if(value)root.style.setProperty(key,value);else root.style.removeProperty(key)}})()`)
+    await click('Dark', '[role="button"]')
+  }
+}
+
 try {
   await import(pathToFileURL(join(root, 'out/main/index.js')).href)
   await until(() => { win = BrowserWindow.getAllWindows()[0]; return Boolean(win) }, 'main window')
@@ -137,6 +180,8 @@ try {
   assert.ok((await audio()).positionSec >= initialAudio.positionSec)
   await capture('02-glass-gallery')
   pass('Classic and Glass changes preserve real playback, position and queue')
+
+  await checkInterfaceBackgrounds()
 
   await click('Crear interfaz', '.if-manager button')
   await until(() => js(`Boolean(document.querySelector('.if-editor'))`), 'visual editor mounted')

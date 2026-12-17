@@ -14,9 +14,10 @@
 //     DECODER_RETIRED event after a gapless transition).
 
 import { broadcast } from '../ipc/events'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { open, stat } from 'node:fs/promises'
 import { freemem, platform, totalmem } from 'node:os'
+import { promisify } from 'node:util'
 import {
   CA_INIT_NULL_BACKEND,
   CA_EVENT_DECODE_ERROR,
@@ -85,8 +86,15 @@ const DEFAULT_SCREEN_FFT_INTERVAL_MS = Math.round(1000 / MAX_SCREEN_FFT_HZ)
 const METER_INTERVAL_MS = 33
 // How much audio the meters average per measurement, in seconds.
 const METER_WINDOW_SEC = 0.035
-// Native events (track changes, device changes) are polled at this cadence.
-const EVENT_POLL_MS = 25
+// Native events (track changes, device changes) are polled quickly while
+// active and backed off when idle to avoid waking the main process 40×/sec.
+const EVENT_POLL_ACTIVE_MS = 25
+const EVENT_POLL_IDLE_MS = 250
+const EVENT_POLL_BOOST_MS = 1_000
+const MAC_VM_STAT_CACHE_TTL_MS = 2_000
+const DEVICE_CACHE_TTL_MS = 2_000
+
+const execFileAsync = promisify(execFile)
 
 interface PlaybackMemorySnapshot {
   freeMemBytes: number
@@ -94,24 +102,45 @@ interface PlaybackMemorySnapshot {
   totalMemBytes: number
 }
 
-function readMacPlaybackAvailableMemoryBytes(): number | null {
+let cachedMacVmStatBytes: number | null = null
+let cachedMacVmStatAt = 0
+let inflightMacVmStat: Promise<number | null> | null = null
+
+async function readMacPlaybackAvailableMemoryBytes(): Promise<number | null> {
   if (platform() !== 'darwin') return null
 
-  try {
-    const vmStatOutput = execFileSync('/usr/bin/vm_stat', {
-      encoding: 'utf8',
-      timeout: 500,
-    })
-    return parseMacVmStatAvailableMemoryBytes(vmStatOutput)
-  } catch {
-    return null
+  const now = Date.now()
+  if (cachedMacVmStatAt > 0 && now - cachedMacVmStatAt < MAC_VM_STAT_CACHE_TTL_MS) {
+    return cachedMacVmStatBytes
   }
+  if (inflightMacVmStat) return inflightMacVmStat
+
+  const pending = execFileAsync('/usr/bin/vm_stat', [], {
+    encoding: 'utf8',
+    timeout: 500,
+  }).then(
+    ({ stdout }) => {
+      const parsed = parseMacVmStatAvailableMemoryBytes(stdout)
+      cachedMacVmStatBytes = parsed
+      cachedMacVmStatAt = Date.now()
+      return parsed
+    },
+    () => {
+      cachedMacVmStatBytes = null
+      cachedMacVmStatAt = Date.now()
+      return null
+    },
+  ).finally(() => {
+    if (inflightMacVmStat === pending) inflightMacVmStat = null
+  })
+  inflightMacVmStat = pending
+  return pending
 }
 
-function getPlaybackMemorySnapshot(): PlaybackMemorySnapshot {
+async function getPlaybackMemorySnapshot(): Promise<PlaybackMemorySnapshot> {
   const freeMemBytes = freemem()
   const totalMemBytes = totalmem()
-  const macAvailableMemBytes = readMacPlaybackAvailableMemoryBytes()
+  const macAvailableMemBytes = await readMacPlaybackAvailableMemoryBytes()
   return {
     freeMemBytes,
     availableMemBytes: Math.max(freeMemBytes, macAvailableMemBytes ?? 0),
@@ -248,15 +277,19 @@ export class AudioEngine {
   private status: PlaybackStatus = 'stopped'
   private progressTimer: NodeJS.Timeout | null = null
   private eventTimer: NodeJS.Timeout | null = null
+  private eventPollMs = 0
+  private eventBoostUntil = 0
   private frameTimer: NodeJS.Timeout | null = null
   private frameTickMs = 0
   private fftMode: FftMode = 'off'
   private fftIntervalMs = 0
   private screenFftIntervalMs = DEFAULT_SCREEN_FFT_INTERVAL_MS
-  private fftOut: number[] = new Array(FFT_BINS_OUT).fill(0)
+  private fftOut: Float32Array = new Float32Array(FFT_BINS_OUT)
+  private fftEmitted = false
   private lastFftAt = 0
   private lastMeterAt = 0
   private meterEnabled = false
+  private meterEmitted = false
   private currentStreamSource: StreamLoadSource = 'none'
   private currentStreamLoadResult: StreamLoadTelemetry = {
     source: 'none',
@@ -268,6 +301,8 @@ export class AudioEngine {
   }
   private deviceNumbers = new Map<string, number>()
   private nextDeviceNumber = 1
+  private cachedNativeDevices: NativeDeviceInfo[] | null = null
+  private cachedNativeDevicesAt = 0
   private onDeviceChanged: ((deviceId: number) => void) | null = null
   private gaplessHooks: GaplessHooks | null = null
   private eqApplier: ((player: NativePlayer) => void) | null = null
@@ -314,14 +349,40 @@ export class AudioEngine {
     this.outputReady = this.openOutputDevice().catch(err => {
       console.error('[audio] could not open the audio output:', err instanceof Error ? err.message : err)
     })
-    this.eventTimer = setInterval(() => this.handleEvents(), EVENT_POLL_MS)
-    this.eventTimer.unref?.()
+    this.syncEventTimer()
     console.log('[audio] crate-audio engine initialized')
   }
 
   private async openOutputDevice(): Promise<void> {
+    this.boostEventTimer()
     await openOutput(this.outputDeviceId, this.outputPolicy)
     this.broadcastOutputInfo()
+  }
+
+  private isEventPollActive(now = Date.now()): boolean {
+    return (
+      this.status === 'playing' ||
+      this.status === 'loading' ||
+      this.retiring.size > 0 ||
+      now < this.eventBoostUntil
+    )
+  }
+
+  private syncEventTimer(now = Date.now()): void {
+    if (!this.initialized) return
+    const desiredMs = this.isEventPollActive(now) ? EVENT_POLL_ACTIVE_MS : EVENT_POLL_IDLE_MS
+    if (this.eventTimer && this.eventPollMs === desiredMs) return
+    if (this.eventTimer) clearInterval(this.eventTimer)
+    this.eventPollMs = desiredMs
+    this.eventTimer = setInterval(() => this.handleEvents(), desiredMs)
+    this.eventTimer.unref?.()
+  }
+
+  private boostEventTimer(durationMs = EVENT_POLL_BOOST_MS): void {
+    const now = Date.now()
+    const target = now + durationMs
+    if (target > this.eventBoostUntil) this.eventBoostUntil = target
+    this.syncEventTimer(now)
   }
 
   private get deck(): NativePlayer {
@@ -678,7 +739,9 @@ export class AudioEngine {
           break
         case CA_EVENT_TRACK_ENDED:
           if (event.playerId === this.player.id && this.current && event.serial === this.current.serial) {
+            this.eventBoostUntil = 0
             this.setStatus('stopped')
+            this.syncEventTimer()
             this.stopProgressTimer()
             this.emitProgress()
             this.gaplessHooks?.onTrackEnded()
@@ -699,9 +762,12 @@ export class AudioEngine {
           this.broadcastOutputInfo()
           break
         case CA_EVENT_DEVICE_LOST:
+          this.invalidateDeviceCache()
           this.handleDeviceLost()
           break
         case CA_EVENT_DEVICE_REROUTED:
+          this.invalidateDeviceCache()
+          this.boostEventTimer()
           // The system default changed: reopen so the format matches the new device.
           if (this.outputDeviceId == null) {
             this.outputReady = this.openOutputDevice().catch(err => {
@@ -716,6 +782,9 @@ export class AudioEngine {
         default:
           break
       }
+    }
+    if (this.eventPollMs === EVENT_POLL_ACTIVE_MS && !this.isEventPollActive()) {
+      this.syncEventTimer()
     }
   }
 
@@ -740,7 +809,9 @@ export class AudioEngine {
   pause(): void {
     if (!this.current) return
     this.deck.pause()
+    this.eventBoostUntil = 0
     this.setStatus('paused')
+    this.syncEventTimer()
     this.stopProgressTimer()
   }
 
@@ -748,7 +819,9 @@ export class AudioEngine {
     if (!this.current) return
     this.deck.pause()
     this.deck.seek(0)
+    this.eventBoostUntil = 0
     this.setStatus('paused')
+    this.syncEventTimer()
     this.stopProgressTimer()
     this.emitProgress()
   }
@@ -758,12 +831,17 @@ export class AudioEngine {
     const duration = this.current.info.duration
     const clamped = Math.max(0, duration > 0 ? Math.min(seconds, duration) : seconds)
     this.deck.seek(clamped)
+    this.boostEventTimer()
     this.emitProgress()
   }
 
-  setVolume(v: number): void {
-    this.volume = Math.max(0, Math.min(1, v))
+  setVolume(v: number): boolean {
+    if (!Number.isFinite(v)) return false
+    const next = Math.max(0, Math.min(1, v))
+    if (next === this.volume) return false
+    this.volume = next
     if (this.player) this.player.setVolume(this.volume)
+    return true
   }
 
   // Set the volume-leveler multiplier (1.0 = unchanged) of the track being
@@ -793,13 +871,30 @@ export class AudioEngine {
     this.syncFrameTimer()
   }
 
-  getStatus(): PlaybackStatus {
-    if (this.status === 'loading') return 'loading'
-    if (!this.current || !this.player) return 'stopped'
+  getStatusSnapshot(): { status: PlaybackStatus; positionSec: number } {
+    if (this.status === 'loading') {
+      return {
+        status: 'loading',
+        positionSec: this.current && this.player ? this.player.status().position : 0,
+      }
+    }
+    if (!this.current || !this.player) {
+      return { status: 'stopped', positionSec: 0 }
+    }
     const state = this.player.status()
-    if (state.state === CA_PLAYER_PLAYING) return 'playing'
-    if (state.state === CA_PLAYER_PAUSED) return 'paused'
-    return state.ended ? 'stopped' : 'paused'
+    const status: PlaybackStatus =
+      state.state === CA_PLAYER_PLAYING
+        ? 'playing'
+        : state.state === CA_PLAYER_PAUSED
+          ? 'paused'
+          : state.ended
+            ? 'stopped'
+            : 'paused'
+    return { status, positionSec: state.position }
+  }
+
+  getStatus(): PlaybackStatus {
+    return this.getStatusSnapshot().status
   }
 
   getCurrentPath(): string | null { return this.current?.path ?? null }
@@ -840,26 +935,61 @@ export class AudioEngine {
     }
   }
 
+  invalidateDeviceCache(): void {
+    this.cachedNativeDevices = null
+    this.cachedNativeDevicesAt = 0
+  }
+
+  private getNativeDevices(forceRefresh = false): NativeDeviceInfo[] {
+    const now = Date.now()
+    if (
+      !forceRefresh &&
+      this.cachedNativeDevices &&
+      now - this.cachedNativeDevicesAt < DEVICE_CACHE_TTL_MS
+    ) {
+      return this.cachedNativeDevices
+    }
+    const devices = listNativeDevices()
+    this.cachedNativeDevices = devices
+    this.cachedNativeDevicesAt = now
+    return devices
+  }
+
   listOutputDevices(): AudioOutputDevice[] {
     this.ensureInit()
     const output = getOutputInfo()
-    return listNativeDevices().map(device => this.toOutputDevice(device, output))
+    return this.getNativeDevices(true).map(device => this.toOutputDevice(device, output))
   }
 
   getOutputDevice(): AudioOutputDevice | null {
-    const devices = this.listOutputDevices()
-    return devices.find(d => d.isCurrent) ?? devices.find(d => d.isDefault) ?? devices[0] ?? null
+    this.ensureInit()
+    const output = getOutputInfo()
+    const hadCache = this.cachedNativeDevices !== null
+    let devices = this.getNativeDevices(false)
+    const findCurrent = (list: NativeDeviceInfo[]): NativeDeviceInfo | undefined => {
+      if (this.outputDeviceId == null) return list.find(d => d.isDefault)
+      return list.find(d => d.id === this.outputDeviceId)
+    }
+    let match = findCurrent(devices)
+    const missingActiveOutput = output.open && Boolean(output.deviceId) && !devices.some(d => d.id === output.deviceId)
+    if (hadCache && (!match || missingActiveOutput)) {
+      devices = this.getNativeDevices(true)
+      match = findCurrent(devices)
+    }
+    const chosen = match ?? devices.find(d => d.isDefault) ?? devices[0]
+    return chosen ? this.toOutputDevice(chosen, output) : null
   }
 
   async setOutputDevice(deviceId: number): Promise<AudioOutputDevice> {
     this.ensureInit()
-    const devices = listNativeDevices()
+    const devices = this.getNativeDevices(true)
     const target = devices.find(device => this.deviceNumber(device.id) === deviceId)
     if (!target) throw new Error(`Audio output device ${deviceId} is not available`)
     this.outputDeviceId = target.id
+    this.boostEventTimer()
     this.outputReady = this.openOutputDevice()
     await this.outputReady
-    const selected = this.getOutputDevice() ?? this.toOutputDevice(target, getOutputInfo())
+    const selected = this.toOutputDevice(target, getOutputInfo())
     this.onDeviceChanged?.(selected.id)
     return selected
   }
@@ -872,10 +1002,12 @@ export class AudioEngine {
   async setOutputPolicy(policy: Partial<NativeOutputPolicy>): Promise<OutputInfoPayload> {
     this.outputPolicy = { ...this.outputPolicy, ...policy }
     if (!this.initialized) return this.getOutputInfoPayload()
+    this.boostEventTimer()
     await this.outputReady
     await setNativeOutputPolicy(this.outputPolicy)
-    this.broadcastOutputInfo()
-    return this.getOutputInfoPayload()
+    const payload = this.getOutputInfoPayload()
+    broadcast('audio:output-changed', payload)
+    return payload
   }
 
   getOutputInfoPayload(): OutputInfoPayload {
@@ -1190,7 +1322,7 @@ export class AudioEngine {
   } = {}): Promise<StreamCreateResult> {
     const start = Date.now()
 
-    const memorySnapshot = getPlaybackMemorySnapshot()
+    const memorySnapshot = await getPlaybackMemorySnapshot()
     const memoryDecision = this.canUseMemoryForPlayback(sizeBytes, options.allowSecondTrack ?? false, memorySnapshot)
     if (!memoryDecision.canUse) {
       console.info('[audio] playback memory rejected', {
@@ -1274,7 +1406,7 @@ export class AudioEngine {
 
       let decoder: Decoder
       try {
-        decoder = Decoder.openMemory(buffer, path, { exactDuration: true })
+        decoder = await Decoder.openMemoryAsync(buffer, path, { exactDuration: true })
       } catch (err) {
         console.warn(`[audio] cannot decode ${path} from memory:`, (err as Error).message)
         return {
@@ -1282,6 +1414,19 @@ export class AudioEngine {
           source: 'none',
           reason: 'memory-stream-failed',
           sizeBytes: buffer.byteLength,
+          durationMs: Date.now() - start,
+          attemptedMemory: true,
+          buffer: noBufferTelemetry(),
+        }
+      }
+
+      if (options.abortSignal?.aborted) {
+        decoder.close()
+        return {
+          stream: null,
+          source: 'none',
+          reason: 'memory-read-failed',
+          sizeBytes: null,
           durationMs: Date.now() - start,
           attemptedMemory: true,
           buffer: noBufferTelemetry(),
@@ -1346,8 +1491,8 @@ export class AudioEngine {
 
   private canUseMemoryForPlayback(
     size: number,
-    allowSecondTrack = false,
-    memorySnapshot: PlaybackMemorySnapshot = getPlaybackMemorySnapshot(),
+    allowSecondTrack: boolean,
+    memorySnapshot: PlaybackMemorySnapshot,
   ): { canUse: boolean; reason: StreamCreateFailureReason | null; sizeBytes: number } {
     return decidePlaybackMemoryUse({
       fileSizeBytes: size,
@@ -1368,6 +1513,7 @@ export class AudioEngine {
   private setStatus(status: PlaybackStatus): void {
     if (this.status === status) return
     this.status = status
+    this.syncEventTimer()
     broadcast('audio:state-changed', { status })
   }
 
@@ -1401,13 +1547,23 @@ export class AudioEngine {
   // their respective cadences, so the renderer doesn't get hit by two parallel
   // IPC streams when both are active at the same rate (the common case).
   private syncFrameTimer(): void {
-    const playing = this.getStatus() === 'playing'
+    const playing = this.status === 'playing' && Boolean(this.current && this.player)
     const fftActive = playing && this.fftMode !== 'off'
     const meterActive = playing && this.meterEnabled
 
     if (!fftActive && !meterActive) {
       this.stopFrameTimer(true, true)
       return
+    }
+
+    if (!fftActive && this.fftEmitted) {
+      this.fftEmitted = false
+      this.fftOut.fill(0)
+      broadcast('audio:fft', { bins: this.fftOut })
+    }
+    if (!meterActive && this.meterEmitted) {
+      this.meterEmitted = false
+      broadcast('audio:levels', { peakL: 0, peakR: 0, rmsL: 0, rmsR: 0 })
     }
 
     const fftMs = fftActive
@@ -1434,8 +1590,8 @@ export class AudioEngine {
   }
 
   private framePulse(): void {
+    if (this.status !== 'playing') return
     const now = Date.now()
-    if (this.getStatus() !== 'playing') return
     if (this.fftMode !== 'off' && this.fftIntervalMs > 0 && now - this.lastFftAt >= this.fftIntervalMs - 1) {
       this.lastFftAt = now
       this.emitFft()
@@ -1453,11 +1609,13 @@ export class AudioEngine {
       this.frameTickMs = 0
       this.fftIntervalMs = 0
     }
-    if (sendFftFlatline) {
+    if (sendFftFlatline && this.fftEmitted) {
+      this.fftEmitted = false
       this.fftOut.fill(0)
       broadcast('audio:fft', { bins: this.fftOut })
     }
-    if (sendMeterFlatline) {
+    if (sendMeterFlatline && this.meterEmitted) {
+      this.meterEmitted = false
       broadcast('audio:levels', { peakL: 0, peakR: 0, rmsL: 0, rmsR: 0 })
     }
   }
@@ -1465,13 +1623,20 @@ export class AudioEngine {
   private emitFft(): void {
     if (!this.player || !this.current) return
     toDisplayBins(this.player.fft(), this.fftOut)
+    this.fftEmitted = true
     broadcast('audio:fft', { bins: this.fftOut })
   }
 
   private emitLevels(): void {
     if (!this.player || !this.current) return
-    const [peakL, peakR, rmsL, rmsR] = this.player.levels(METER_WINDOW_SEC)
-    broadcast('audio:levels', { peakL, peakR, rmsL, rmsR })
+    const levels = this.player.levels(METER_WINDOW_SEC)
+    this.meterEmitted = true
+    broadcast('audio:levels', {
+      peakL: levels[0],
+      peakR: levels[1],
+      rmsL: levels[2],
+      rmsR: levels[3],
+    })
   }
 
   private intervalFromScreenHz(screenHz: number | undefined): number {
@@ -1494,13 +1659,18 @@ export class AudioEngine {
     this.currentStreamSource = 'none'
     this.resetCurrentStreamLoadResult()
     this.stopProgressTimer()
+    this.eventBoostUntil = 0
     this.setStatus('stopped')
+    this.syncEventTimer()
   }
 
   dispose(): void {
     this.unload()
     if (this.eventTimer) clearInterval(this.eventTimer)
     this.eventTimer = null
+    this.eventPollMs = 0
+    this.eventBoostUntil = 0
+    this.invalidateDeviceCache()
     if (!this.initialized) return
     // Closing the output restores the device's original rate and releases
     // exclusive access before the process exits.

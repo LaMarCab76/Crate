@@ -1,6 +1,10 @@
+import type { DbTrack } from '@shared/types/db'
 import { getRepos, type Repos } from '../db/repositories'
 import { broadcast } from '../ipc/events'
+import { getLibraryWorkerClient } from '../workers/LibraryWorkerClient'
 import { shouldBackfill } from './backfillCandidate'
+import { getLyricsIndexService } from './LyricsIndexService'
+import { lyricsViewToIndexEntry } from './lyricsLibraryOverview'
 import { getLyricsService } from './LyricsService'
 import { getLyricsSettings } from './LyricsSettings'
 
@@ -10,8 +14,18 @@ const BACKFILL_CONCURRENCY = 2
 // Pause between fetches per worker so a large initial sweep drips rather than
 // saturating LRCLIB even within the provider's limits.
 const BACKFILL_GAP_MS = 250
+// Fallback chunk size when the library worker is unavailable so in-main disk
+// checks yield frequently to the event loop.
+const FALLBACK_SWEEP_YIELD_EVERY = 10
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+const yieldEventLoop = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+
+interface UnindexedTrack {
+  track: DbTrack
+  folderId: number
+  folderPath: string
+}
 
 // Proactively fills in missing lyrics in the background. Two entry points:
 //   - enqueue(trackId): called from the import path for each freshly-added track
@@ -28,6 +42,7 @@ export class LyricsBackfillService {
   private workers = 0
   private stopped = false
   private sweepDone = false
+  private sweeping = false
   private total = 0
   private done = 0
   private found = 0
@@ -58,26 +73,111 @@ export class LyricsBackfillService {
     this.ensureWorkers()
   }
 
-  // One-time sweep over the existing library. Enqueues only tracks with no
-  // lyrics anywhere (status 'none'). Idempotent per session via sweepDone.
+  // One-time non-blocking sweep over the existing library. Reads known lyrics
+  // status from LyricsIndexService first and offloads any unindexed tracks to
+  // LibraryWorkerClient.scanLyrics() so startup never blocks the main thread.
+  // Signature stays void for callers in electron/main/index.ts and IPC.
   sweepExistingLibrary(): void {
-    if (this.stopped || this.sweepDone) return
+    if (this.stopped || this.sweepDone || this.sweeping) return
     if (!getLyricsSettings().get().backgroundFetch) return
-    this.sweepDone = true
-    const svc = getLyricsService()
-    for (const folder of this.repos.folders.list()) {
+    this.sweeping = true
+    void this.runSweep()
+      .catch(err => {
+        console.warn('[lyrics-backfill] library sweep failed:', err instanceof Error ? err.message : String(err))
+      })
+      .finally(() => {
+        this.sweeping = false
+      })
+  }
+
+  private async runSweep(): Promise<void> {
+    // Yield once so the caller returns immediately without delaying startup.
+    await yieldEventLoop()
+    if (this.stopped || !getLyricsSettings().get().backgroundFetch) return
+
+    const lyricsIndex = getLyricsIndexService()
+    const unindexed: UnindexedTrack[] = []
+    const readyIds: number[] = []
+
+    const folders = this.repos.folders.list()
+    for (const folder of folders) {
+      if (this.stopped || !getLyricsSettings().get().backgroundFetch) return
       if (folder.provider !== 'local' || folder.role !== 'library') continue
-      for (const track of this.repos.tracks.getByFolder(folder.id)) {
+      const tracks = this.repos.tracks.getByFolder(folder.id)
+      for (const track of tracks) {
         if (this.queued.has(track.id) || this.seen.has(track.id)) continue
-        if (!shouldBackfill(svc.getForTrack(track.id).status)) continue
-        this.queued.add(track.id)
-        this.queue.push(track.id)
+        const indexed = lyricsIndex.lookup(folder.id, folder.path, track.path)
+        if (indexed !== null) {
+          if (shouldBackfill(indexed.status)) readyIds.push(track.id)
+        } else {
+          unindexed.push({ track, folderId: folder.id, folderPath: folder.path })
+        }
       }
+      await yieldEventLoop()
     }
-    this.total = this.queue.length
+
+    if (this.stopped || !getLyricsSettings().get().backgroundFetch) return
+
     this.done = 0
     this.found = 0
+    this.total = this.queue.length
+    for (const id of readyIds) {
+      this.enqueueCandidate(id)
+    }
     this.ensureWorkers()
+
+    if (unindexed.length > 0 && !this.stopped && getLyricsSettings().get().backgroundFetch) {
+      const byId = new Map<number, UnindexedTrack>(unindexed.map(item => [item.track.id, item]))
+      const scannedIds = new Set<number>()
+      try {
+        await getLibraryWorkerClient().scanLyrics(
+          unindexed.map(item => ({ trackId: item.track.id, path: item.track.path })),
+          (trackId, entry) => {
+            scannedIds.add(trackId)
+            const item = byId.get(trackId)
+            if (item) {
+              lyricsIndex.set(item.folderId, item.folderPath, item.track.path, entry)
+            }
+            if (!this.stopped && getLyricsSettings().get().backgroundFetch && shouldBackfill(entry.status)) {
+              this.enqueueCandidate(trackId)
+              this.ensureWorkers()
+            }
+          },
+        )
+      } catch (err) {
+        console.warn(
+          `[lyrics-backfill] worker lyrics scan failed, using yielded in-main fallback: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        const svc = getLyricsService()
+        let sinceYield = 0
+        for (const item of unindexed) {
+          if (this.stopped || !getLyricsSettings().get().backgroundFetch) return
+          if (scannedIds.has(item.track.id)) continue
+          if (this.queued.has(item.track.id) || this.seen.has(item.track.id)) continue
+          const view = svc.getForTrack(item.track.id)
+          lyricsIndex.set(item.folderId, item.folderPath, item.track.path, lyricsViewToIndexEntry(view))
+          if (shouldBackfill(view.status)) {
+            this.enqueueCandidate(item.track.id)
+            this.ensureWorkers()
+          }
+          if (++sinceYield >= FALLBACK_SWEEP_YIELD_EVERY) {
+            sinceYield = 0
+            await yieldEventLoop()
+          }
+        }
+      }
+    }
+
+    if (!this.stopped && getLyricsSettings().get().backgroundFetch) {
+      this.sweepDone = true
+    }
+  }
+
+  private enqueueCandidate(trackId: number): void {
+    if (this.queued.has(trackId) || this.seen.has(trackId)) return
+    this.queued.add(trackId)
+    this.queue.push(trackId)
+    this.total += 1
   }
 
   private ensureWorkers(): void {

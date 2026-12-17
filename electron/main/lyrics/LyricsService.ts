@@ -2,6 +2,7 @@ import { dialog } from 'electron'
 import { writeFileSync } from 'node:fs'
 import { getRepos, type Repos } from '../db/repositories'
 import { broadcast } from '../ipc/events'
+import { createThrottledBroadcaster } from '../ipc/throttle'
 import type { DbTrack } from '@shared/types/db'
 import type { LyricsIndexEntry } from '@shared/types/lyrics-index'
 import type {
@@ -78,6 +79,7 @@ export class LyricsService {
   private lrclib = new LrclibProvider()
   private index = getLyricsIndexService()
   private lookupQueue: LyricsLookupQueue = getLyricsLookupQueue()
+  private progressThrottle = createThrottledBroadcaster(100)
   private searchCache = new Map<number, { createdAt: number; results: LrclibRaw[] }>()
 
   // Session-only memory of tracks LRCLIB had no usable match for, so repeated
@@ -156,6 +158,7 @@ export class LyricsService {
     // populate the index from the streamed results, then build the overview from
     // cache hits. On worker failure we fall back to the in-main scan below.
     const toScan = force ? tracks : tracks.filter(track => !lookup(track))
+    this.progressThrottle.reset('lyrics:library:progress')
     try {
       if (toScan.length > 0) {
         const trackById = new Map(tracks.map(t => [t.id, t] as const))
@@ -166,9 +169,10 @@ export class LyricsService {
             const track = trackById.get(trackId)
             if (track) persistEntry(track, entry)
           },
-          (done, t) => broadcast('lyrics:library:progress', { done, total: t }),
+          (done, t) =>
+            this.progressThrottle.emit('lyrics:library:progress', done >= t, { done, total: t }),
         )
-        broadcast('lyrics:library:progress', { done: total, total })
+        this.progressThrottle.emit('lyrics:library:progress', true, { done: total, total })
       }
       // The index now resolves every scanned track, so force=false and the
       // builder reads from cache. `scan` is only a safety net for tracks with no
@@ -188,8 +192,11 @@ export class LyricsService {
         lookup,
         scan: track => this.getForTrack(track.id),
         onScanned: persistEntry,
-        onProgress: (done, total) => broadcast('lyrics:library:progress', { done, total }),
+        onProgress: (done, total) =>
+          this.progressThrottle.emit('lyrics:library:progress', done >= total, { done, total }),
       })
+    } finally {
+      this.progressThrottle.reset('lyrics:library:progress')
     }
   }
 
@@ -386,46 +393,53 @@ export class LyricsService {
     let done = 0
     let found = 0
     let failed = 0
-    for (const id of trackIds) {
-      const track = this.repos.tracks.getById(id)
-      const currentView = this.getForTrack(id)
-      const alreadyResolved =
-        currentView.status === 'found_synced' ||
-        currentView.status === 'found_plain' ||
-        currentView.status === 'instrumental'
-      const nextAllowedAt = alreadyResolved ? null : this.nextLookupAllowedAt()
-      broadcast('lyrics:selection:progress', {
-        done,
-        total,
-        found,
-        failed,
-        phase: nextAllowedAt != null && nextAllowedAt > Date.now() ? 'waiting' : 'queued',
-        currentTrackId: id,
-        currentTitle: track?.title,
-        nextAllowedAt,
-      })
-      try {
-        const view = await this.fetchOnline(id)
-        if (view.status === 'found_synced' || view.status === 'found_plain' || view.status === 'instrumental') {
-          found++
-        } else if (view.status === 'failed_provider') {
+    this.progressThrottle.reset('lyrics:selection:progress')
+    try {
+      for (const id of trackIds) {
+        const track = this.repos.tracks.getById(id)
+        const currentView = this.getForTrack(id)
+        const alreadyResolved =
+          currentView.status === 'found_synced' ||
+          currentView.status === 'found_plain' ||
+          currentView.status === 'instrumental'
+        const nextAllowedAt = alreadyResolved ? null : this.nextLookupAllowedAt()
+        const prePhase = nextAllowedAt != null && nextAllowedAt > Date.now() ? 'waiting' : 'queued'
+        this.progressThrottle.emit('lyrics:selection:progress', done === 0 || prePhase === 'waiting', {
+          done,
+          total,
+          found,
+          failed,
+          phase: prePhase,
+          currentTrackId: id,
+          currentTitle: track?.title,
+          nextAllowedAt,
+        })
+        try {
+          const view = await this.fetchOnline(id)
+          if (view.status === 'found_synced' || view.status === 'found_plain' || view.status === 'instrumental') {
+            found++
+          } else if (view.status === 'failed_provider') {
+            failed++
+          }
+          broadcast('lyrics:changed', { trackId: id })
+        } catch {
           failed++
         }
-        broadcast('lyrics:changed', { trackId: id })
-      } catch {
-        failed++
+        done++
+        const isFinal = done >= total
+        this.progressThrottle.emit('lyrics:selection:progress', isFinal, {
+          done,
+          total,
+          found,
+          failed,
+          phase: isFinal ? 'complete' : 'fetching',
+          currentTrackId: id,
+          currentTitle: track?.title,
+          nextAllowedAt: this.nextLookupAllowedAt(),
+        })
       }
-      done++
-      broadcast('lyrics:selection:progress', {
-        done,
-        total,
-        found,
-        failed,
-        phase: done >= total ? 'complete' : 'fetching',
-        currentTrackId: id,
-        currentTitle: track?.title,
-        nextAllowedAt: this.nextLookupAllowedAt(),
-      })
+    } finally {
+      this.progressThrottle.reset('lyrics:selection:progress')
     }
     return { done, found, failed }
   }

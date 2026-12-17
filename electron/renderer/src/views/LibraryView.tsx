@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useDeferredValue, useMemo, useState } from 'react'
 import { Icon } from '@renderer/components/Icon'
 import { TrackTable } from '@renderer/components/TrackTable'
 import { ListPrefsDivider, ListPrefsMenu, ListPrefsOptions, SortDirectionButton } from '@renderer/components/ListPrefsMenu'
@@ -73,23 +73,28 @@ export function LibraryView() {
   const dismissMetadataPrompt = useLibraryStore(s => s.dismissMetadataCompletionPrompt)
   const requestMetadataFix = useNavIntentStore(s => s.requestMetadataFix)
   const [prefs, setPrefs] = useListPrefs('library')
+  const deferredQuery = useDeferredValue(prefs.query)
   const [defaults] = useState(() => createListPrefsDefaults())
   const visibleTracks = useMemo(() => {
     let next = tracks
-    if (prefs.query.trim()) {
-      next = next.filter(t => trackMatchesQuery(t, prefs.query))
+    if (deferredQuery.trim()) {
+      next = next.filter(t => trackMatchesQuery(t, deferredQuery))
     }
     if (prefs.favoritesOnly) {
       next = next.filter(t => t.loved)
     }
     return sortTracks(next, prefs.sortBy, prefs.sortDir)
-  }, [tracks, prefs.favoritesOnly, prefs.query, prefs.sortBy, prefs.sortDir])
+  }, [tracks, prefs.favoritesOnly, deferredQuery, prefs.sortBy, prefs.sortDir])
+
+  const totalDur = useMemo(
+    () => visibleTracks.reduce((s, t) => s + t.d, 0),
+    [visibleTracks],
+  )
 
   if (tracks.length === 0) {
     return <EmptyState />
   }
 
-  const totalDur = visibleTracks.reduce((s, t) => s + t.d, 0)
   const filters = [
     ...prefs.query.trim() ? [`texto “${prefs.query.trim()}”`] : [],
     ...(prefs.favoritesOnly ? ['favoritas'] : []),

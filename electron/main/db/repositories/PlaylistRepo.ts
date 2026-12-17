@@ -2,7 +2,6 @@ import type { Database as BetterSqliteDatabase } from 'better-sqlite3'
 import type { DbPlaylist } from '@shared/types/db'
 
 export class PlaylistRepo {
-  private db: BetterSqliteDatabase
   private stmtList
   private stmtById
   private stmtInsert
@@ -10,9 +9,9 @@ export class PlaylistRepo {
   private stmtAddTrack
   private stmtNextPosition
   private stmtRemoveTrack
+  private txAddTracks: (playlistId: number, ids: number[]) => void
 
   constructor(db: BetterSqliteDatabase) {
-    this.db = db
     this.stmtList = db.prepare<unknown[], DbPlaylist>(`
       SELECT * FROM playlists ORDER BY sort_order ASC, name COLLATE NOCASE ASC
     `)
@@ -32,6 +31,13 @@ export class PlaylistRepo {
     this.stmtRemoveTrack = db.prepare(`
       DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?
     `)
+    this.txAddTracks = db.transaction((playlistId: number, ids: number[]) => {
+      const now = new Date().toISOString()
+      let next = this.stmtNextPosition.get(playlistId)?.next ?? 0
+      for (const tid of ids) {
+        this.stmtAddTrack.run(playlistId, tid, next++, now)
+      }
+    })
   }
 
   list(): DbPlaylist[] {
@@ -53,14 +59,8 @@ export class PlaylistRepo {
   }
 
   addTracks(playlistId: number, trackIds: number[]): void {
-    const tx = this.db.transaction((ids: number[]) => {
-      const now = new Date().toISOString()
-      for (const tid of ids) {
-        const next = this.stmtNextPosition.get(playlistId)?.next ?? 0
-        this.stmtAddTrack.run(playlistId, tid, next, now)
-      }
-    })
-    tx(trackIds)
+    if (trackIds.length === 0) return
+    this.txAddTracks(playlistId, trackIds)
   }
 
   removeTrack(playlistId: number, trackId: number): void {

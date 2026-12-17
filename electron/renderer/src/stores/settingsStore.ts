@@ -116,6 +116,7 @@ function lyricsPrefsFromTweak(t: Tweak): LyricsSettingsState {
 
 const STORAGE_KEY = 'crate.tweaks.v1'
 const LIST_PREFS_STORAGE_KEY = 'crate.listPrefs.v1'
+const LIST_PREFS_PERSIST_DEBOUNCE_MS = 400
 
 function load(): Tweak {
   if (typeof window === 'undefined') return TWEAK_DEFAULTS
@@ -202,7 +203,12 @@ function loadListPrefs(): ListPrefsMap {
   }
 }
 
-function persistListPrefs(listPrefs: ListPrefsMap): void {
+let pendingListPrefs: ListPrefsMap | null = null
+let listPrefsPersistTimer: ReturnType<typeof setTimeout> | null = null
+let listPrefsFlushListenersInstalled = false
+
+function writePersistedListPrefs(listPrefs: ListPrefsMap): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return
   try {
     window.localStorage.setItem(LIST_PREFS_STORAGE_KEY, JSON.stringify(listPrefs))
   } catch {
@@ -210,11 +216,57 @@ function persistListPrefs(listPrefs: ListPrefsMap): void {
   }
 }
 
+export function flushPersistedListPrefs(): void {
+  if (listPrefsPersistTimer != null) {
+    clearTimeout(listPrefsPersistTimer)
+    listPrefsPersistTimer = null
+  }
+  if (!pendingListPrefs) return
+  const snapshot = pendingListPrefs
+  pendingListPrefs = null
+  writePersistedListPrefs(snapshot)
+}
+
+function ensureListPrefsFlushListeners(): void {
+  if (listPrefsFlushListenersInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  listPrefsFlushListenersInstalled = true
+  window.addEventListener('beforeunload', flushPersistedListPrefs)
+  window.addEventListener('pagehide', flushPersistedListPrefs)
+}
+
+function removeListPrefsFlushListeners(): void {
+  if (!listPrefsFlushListenersInstalled || typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return
+  listPrefsFlushListenersInstalled = false
+  window.removeEventListener('beforeunload', flushPersistedListPrefs)
+  window.removeEventListener('pagehide', flushPersistedListPrefs)
+}
+
+function persistListPrefs(listPrefs: ListPrefsMap): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return
+  ensureListPrefsFlushListeners()
+  pendingListPrefs = listPrefs
+  if (listPrefsPersistTimer != null) clearTimeout(listPrefsPersistTimer)
+  listPrefsPersistTimer = setTimeout(() => {
+    listPrefsPersistTimer = null
+    const snapshot = pendingListPrefs
+    pendingListPrefs = null
+    if (snapshot) writePersistedListPrefs(snapshot)
+  }, LIST_PREFS_PERSIST_DEBOUNCE_MS)
+}
+
 export const useListPrefsStore = create<ListPrefsStore>((set) => ({
   listPrefs: loadListPrefs(),
   setListPrefs: (kind, patch) => {
     set(state => {
       const current = state.listPrefs[kind]
+      let changed = false
+      for (const key of Object.keys(patch) as Array<keyof ListPrefsMap[typeof kind]>) {
+        if (current[key] !== patch[key]) {
+          changed = true
+          break
+        }
+      }
+      if (!changed) return state
       const nextByKind = { ...current, ...patch }
       const next = {
         ...state.listPrefs,
@@ -347,7 +399,11 @@ if (typeof window !== 'undefined') {
       return { tweak: next }
     })
   })
-  import.meta.hot?.dispose(() => offExclusiveMode?.())
+  import.meta.hot?.dispose(() => {
+    flushPersistedListPrefs()
+    removeListPrefsFlushListeners()
+    offExclusiveMode?.()
+  })
 }
 
 // Compatibility wrapper for the existing useTweaks() callsites (App, Settings).

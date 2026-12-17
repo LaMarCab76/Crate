@@ -1,4 +1,4 @@
-import { type CSSProperties } from 'react'
+import { memo, useId, type CSSProperties } from 'react'
 import type { Album, Pattern } from '@shared/types/library'
 
 function seeded(seed: number): () => number {
@@ -21,10 +21,19 @@ export interface ArtworkProps {
   size?: number
   radius?: number
   objectFit?: 'cover' | 'contain'
+  eager?: boolean
   style?: CSSProperties
 }
 
-export function Artwork({ album, radius = 6, objectFit = 'cover', style }: ArtworkProps) {
+export const Artwork = memo(function Artwork({
+  album,
+  size,
+  radius = 6,
+  objectFit = 'cover',
+  eager = false,
+  style,
+}: ArtworkProps) {
+  const rawUid = useId()
   if (!album) return null
 
   // If we have a real cover cached on disk, render the bitmap. The crate://
@@ -33,20 +42,38 @@ export function Artwork({ album, radius = 6, objectFit = 'cover', style }: Artwo
   // renders something even before any artwork is extracted.
   const artworkPath = album.artworkPath
   if (artworkPath) {
-    const src = `crate://artwork/${encodeURIComponent(artworkPath)}`
+    const thumbQuery = size != null && Number.isFinite(size) && size > 0
+      ? `?w=${size > 256 ? 512 : 256}`
+      : ''
+    const src = `crate://artwork/${encodeURIComponent(artworkPath)}${thumbQuery}`
+    const loading = eager ? 'eager' : 'lazy'
     if (objectFit === 'contain') {
       return (
         <div style={{ position: 'relative', width: '100%', height: '100%', borderRadius: radius, overflow: 'hidden' }}>
-          <img src={src} alt="" draggable={false} style={{
-            position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%',
-            objectFit: 'cover',
-            filter: 'blur(20px) brightness(0.5) saturate(1.3)',
-            transform: 'scale(1.2)',
-          }} />
-          <img src={src} alt="" draggable={false} style={{
-            position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%',
-            objectFit: 'contain',
-          }} />
+          <img
+            src={src}
+            alt=""
+            draggable={false}
+            loading={loading}
+            decoding="async"
+            style={{
+              position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%',
+              objectFit: 'cover',
+              filter: 'blur(20px) brightness(0.5) saturate(1.3)',
+              transform: 'scale(1.2)',
+            }}
+          />
+          <img
+            src={src}
+            alt=""
+            draggable={false}
+            loading={loading}
+            decoding="async"
+            style={{
+              position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%',
+              objectFit: 'contain',
+            }}
+          />
         </div>
       )
     }
@@ -55,6 +82,8 @@ export function Artwork({ album, radius = 6, objectFit = 'cover', style }: Artwo
         src={src}
         alt=""
         draggable={false}
+        loading={loading}
+        decoding="async"
         style={{ display: 'block', width: '100%', height: '100%', objectFit: 'cover', borderRadius: radius, ...style }}
       />
     )
@@ -64,7 +93,8 @@ export function Artwork({ album, radius = 6, objectFit = 'cover', style }: Artwo
   const seed = album.seed || 1
   const pat: Pattern = album.pattern || 'grid'
   const rand = seeded(seed)
-  const id = `g${seed}-${pat}`
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, '')
+  const id = `g${seed}-${pat}-${uid}`
 
   const grad = (
     <defs>
@@ -196,4 +226,4 @@ export function Artwork({ album, radius = 6, objectFit = 'cover', style }: Artwo
       {pattern}
     </svg>
   )
-}
+})

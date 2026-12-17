@@ -1,7 +1,7 @@
 import { shell } from 'electron'
 import { open, unlink } from 'node:fs/promises'
 import { basename, posix } from 'node:path'
-import type { Database as BetterSqliteDatabase } from 'better-sqlite3'
+import type { Database as BetterSqliteDatabase, Statement } from 'better-sqlite3'
 import type { DbFolder, DbTrack, DbTrackInsert } from '@shared/types/db'
 import type {
   CloudFolderRef,
@@ -14,6 +14,7 @@ import type { Repos } from '../db/repositories'
 import { getRepos } from '../db/repositories'
 import { broadcast } from '../ipc/events'
 import { buildTrackInsert, isAudioPath } from '../library/ImportService'
+import type { TrackMetadata } from '../library/MetadataExtractor'
 import { parseArtistName } from '../library/ArtistNameParser'
 import { requireLocalLibraryTrackPath } from '../library/localLibraryTrackGuard'
 import { scheduleMirrorForBackupDestination } from '../library-mirror/runtime'
@@ -22,7 +23,7 @@ import { getCloudManifestService } from './CloudManifestService'
 import { audioFacetToMetadata, driveItemRemotePath } from './cloudMetadata'
 import {
   enrichCloudTechnicalTracks,
-  type CloudTechnicalMetadataPatch,
+  type CloudTechnicalMetadataUpdate,
   type CloudTechnicalTrack,
 } from './cloudTechnicalMetadata'
 import { cloudRelativePath } from './cloudPortableManifest'
@@ -62,6 +63,7 @@ export interface CloudSyncResult {
   scanned: number
   imported: number
   removed: number
+  deltaChanges: number
   reset: boolean
   deltaCursor: string
 }
@@ -91,6 +93,7 @@ function remotePathsOverlap(left: string, right: string): boolean {
 
 function cloudTrackInsert(
   item: DriveItem,
+  metadata: TrackMetadata,
   folderId: number,
   driveId: string,
   albumId: number,
@@ -99,7 +102,7 @@ function cloudTrackInsert(
 ): DbTrackInsert {
   const path = `onedrive://${driveId}/${item.id}`
   const base = buildTrackInsert(
-    audioFacetToMetadata(item),
+    metadata,
     path,
     folderId,
     albumId,
@@ -127,6 +130,10 @@ export class OneDriveLibraryService {
   private readonly enrichmentControllers = new Map<number, AbortController>()
   private readonly enrichmentJobs = new Map<number, Promise<void>>()
   private readonly attemptedTechnicalVersions = new Set<string>()
+  private readonly manifestInitializedFolders = new Set<number>()
+  private updateCloudTrackStmt: Statement | null = null
+  private updateTechnicalMetadataStmt: Statement | null = null
+  private verifyTechnicalTrackStmt: Statement | null = null
   private enrichmentQueue: Promise<void> = Promise.resolve()
   private enrichmentStopped = false
   private readonly syncCompleteListeners = new Set<CloudSyncCompleteListener>()
@@ -184,15 +191,28 @@ export class OneDriveLibraryService {
     if (manifest === 'missing' || manifest === 'legacy') {
       await getCloudManifestService().writeManifest(folder.id)
     }
+    this.manifestInitializedFolders.add(folder.id)
     return { folderId: folder.id, driveId, itemId, name: folder.name }
   }
 
-  async resyncFolder(folderId: number): Promise<CloudSyncResult> {
+  async resyncFolder(
+    folderId: number,
+    options: { skipManifestIfUnchanged?: boolean } = {},
+  ): Promise<CloudSyncResult> {
     const result = await this.syncCloudFolder(folderId)
+    if (
+      options.skipManifestIfUnchanged &&
+      result.deltaChanges === 0 &&
+      !result.reset &&
+      this.manifestInitializedFolders.has(folderId)
+    ) {
+      return result
+    }
     const manifest = await getCloudManifestService().importManifest(folderId)
     if (manifest === 'missing' || manifest === 'legacy') {
       await getCloudManifestService().writeManifest(folderId)
     }
+    this.manifestInitializedFolders.add(folderId)
     return result
   }
 
@@ -272,9 +292,12 @@ export class OneDriveLibraryService {
         item_id: currentFolder.item_id,
       }
 
-      const audioChanges = [...changes.values()].filter(item => (
-        isAudioDriveItem(item) && !isMigrationStagingItem(folder, item)
-      )).length
+      let audioChanges = 0
+      for (const item of changes.values()) {
+        if (isAudioDriveItem(item) && !isMigrationStagingItem(folder, item)) {
+          audioChanges += 1
+        }
+      }
       this.emitSync({
         folderId,
         phase: 'indexing',
@@ -283,6 +306,7 @@ export class OneDriveLibraryService {
         total: audioChanges,
       })
 
+      const updateCloudTrackStmt = this.getUpdateCloudTrackStmt()
       const transaction = this.db.transaction(() => {
         const existing = this.db.prepare<[number], ExistingCloudTrack>(`
           SELECT id, item_id, etag, file_size, quickxor_hash FROM tracks
@@ -305,12 +329,14 @@ export class OneDriveLibraryService {
           if (!isAudioDriveItem(item)) continue
           scanned += 1
           fullInventoryAudioIds.add(item.id)
-          const entityIds = this.resolveEntities(item)
+          const metadata = audioFacetToMetadata(item)
+          const entityIds = this.resolveEntities(metadata)
           if (row) {
-            this.updateCloudTrack(row, item, folder, entityIds)
+            this.updateCloudTrack(updateCloudTrackStmt, row, item, metadata, folder, entityIds)
           } else {
             const inserted = this.repos.tracks.insert(cloudTrackInsert(
               item,
+              metadata,
               folder.id,
               folder.drive_id!,
               entityIds.albumId,
@@ -339,6 +365,7 @@ export class OneDriveLibraryService {
         scanned,
         imported,
         removed,
+        deltaChanges: changes.size,
         reset,
         deltaCursor,
       }
@@ -400,11 +427,7 @@ export class OneDriveLibraryService {
     const enriched = await enrichCloudTechnicalTracks(pending, {
       fetchPrefix: (driveId, itemId, maxBytes, activeSignal) =>
         this.client.fetchPrefix(driveId, itemId, maxBytes, activeSignal),
-      update: (track, patch, fetchedEtag) => {
-        const changed = this.updateCloudTechnicalMetadata(track, patch, fetchedEtag)
-        if (changed) this.attemptedTechnicalVersions.add(this.technicalVersion(track))
-        return changed
-      },
+      updateBatch: updates => this.updateCloudTechnicalMetadataBatch(updates),
       onTrackError: (track, error) => {
         this.attemptedTechnicalVersions.add(this.technicalVersion(track))
         console.warn(`[cloud] enrich failed for ${track.filename}:`, (error as Error).message)
@@ -413,50 +436,96 @@ export class OneDriveLibraryService {
     if (enriched > 0) broadcast('library:changed', { reason: 'cloud-enrich', folderId })
   }
 
-  private updateCloudTechnicalMetadata(
-    track: CloudTechnicalTrack,
-    patch: CloudTechnicalMetadataPatch,
-    fetchedEtag: string | null | undefined,
-  ): boolean {
-    const fields: string[] = []
-    const params: Record<string, string | number> = {
-      id: track.id,
-      driveId: track.drive_id!,
-      itemId: track.item_id!,
+  private getUpdateTechnicalMetadataStmt(): Statement {
+    if (!this.updateTechnicalMetadataStmt) {
+      this.updateTechnicalMetadataStmt = this.db.prepare(`
+        UPDATE tracks SET
+          codec = COALESCE(@codec, codec),
+          bitrate = COALESCE(@bitrate, bitrate),
+          sample_rate = COALESCE(@sampleRate, sample_rate),
+          bit_depth = COALESCE(@bitDepth, bit_depth),
+          channels = COALESCE(@channels, channels),
+          duration = COALESCE(@duration, duration)
+        WHERE id = @id
+          AND provider = 'onedrive'
+          AND drive_id = @driveId
+          AND item_id = @itemId
+          AND etag IS @etag
+      `)
     }
-    const add = (column: string, parameter: string, value: string | number | undefined): void => {
-      if (value === undefined) return
-      fields.push(`${column} = @${parameter}`)
-      params[parameter] = value
-    }
-    add('codec', 'codec', patch.codec)
-    if (patch.bitrate !== undefined) {
-      fields.push('bitrate = @bitrate')
-      params.bitrate = patch.bitrate
-    }
-    add('sample_rate', 'sampleRate', patch.sampleRate)
-    add('bit_depth', 'bitDepth', patch.bitDepth)
-    add('channels', 'channels', patch.channels)
-    add('duration', 'duration', patch.duration)
-
-    const expectedEtag = fetchedEtag === undefined ? track.etag : fetchedEtag
-    const etagClause = expectedEtag == null ? 'etag IS NULL' : 'etag = @etag'
-    if (expectedEtag != null) params.etag = expectedEtag
-    const setClause = fields.length > 0 ? fields.join(', ') : 'etag = etag'
-    const result = this.db.prepare(`
-      UPDATE tracks SET ${setClause}
-      WHERE id = @id AND provider = 'onedrive'
-        AND drive_id = @driveId AND item_id = @itemId AND ${etagClause}
-    `).run(params)
-    return result.changes === 1
+    return this.updateTechnicalMetadataStmt
   }
 
-  private resolveEntities(item: DriveItem): {
+  private getVerifyTechnicalTrackStmt(): Statement {
+    if (!this.verifyTechnicalTrackStmt) {
+      this.verifyTechnicalTrackStmt = this.db.prepare(`
+        SELECT 1 FROM tracks
+        WHERE id = @id
+          AND provider = 'onedrive'
+          AND drive_id = @driveId
+          AND item_id = @itemId
+          AND etag IS @etag
+      `)
+    }
+    return this.verifyTechnicalTrackStmt
+  }
+
+  private updateCloudTechnicalMetadataBatch(updates: readonly CloudTechnicalMetadataUpdate[]): number {
+    if (updates.length === 0) return 0
+    const updateStmt = this.getUpdateTechnicalMetadataStmt()
+    const verifyStmt = this.getVerifyTechnicalTrackStmt()
+    let enriched = 0
+    const apply = this.db.transaction((batch: readonly CloudTechnicalMetadataUpdate[]) => {
+      for (const { track, patch, fetchedEtag } of batch) {
+        const expectedEtag = fetchedEtag === undefined ? track.etag : fetchedEtag
+        const hasPatch =
+          patch.codec !== undefined ||
+          patch.bitrate !== undefined ||
+          patch.sampleRate !== undefined ||
+          patch.bitDepth !== undefined ||
+          patch.channels !== undefined ||
+          patch.duration !== undefined
+
+        if (!hasPatch) {
+          const exists = verifyStmt.get({
+            id: track.id,
+            driveId: track.drive_id!,
+            itemId: track.item_id!,
+            etag: expectedEtag ?? null,
+          })
+          if (exists !== undefined) {
+            this.attemptedTechnicalVersions.add(this.technicalVersion(track))
+          }
+          continue
+        }
+
+        const result = updateStmt.run({
+          id: track.id,
+          driveId: track.drive_id!,
+          itemId: track.item_id!,
+          etag: expectedEtag ?? null,
+          codec: patch.codec ?? null,
+          bitrate: patch.bitrate ?? null,
+          sampleRate: patch.sampleRate ?? null,
+          bitDepth: patch.bitDepth ?? null,
+          channels: patch.channels ?? null,
+          duration: patch.duration ?? null,
+        })
+        if (result.changes === 1) {
+          this.attemptedTechnicalVersions.add(this.technicalVersion(track))
+          enriched += 1
+        }
+      }
+    })
+    apply(updates)
+    return enriched
+  }
+
+  private resolveEntities(metadata: TrackMetadata): {
     albumId: number
     artistId: number
     genreId: number | null
   } {
-    const metadata = audioFacetToMetadata(item)
     const parsed = parseArtistName(metadata.artist)
     const artist = this.repos.artists.getOrCreate(parsed.primary || metadata.artist)
     const album = this.repos.albums.getOrCreate(
@@ -468,36 +537,44 @@ export class OneDriveLibraryService {
     return { albumId: album.id, artistId: artist.id, genreId: genre?.id ?? null }
   }
 
+  private getUpdateCloudTrackStmt(): Statement {
+    if (!this.updateCloudTrackStmt) {
+      this.updateCloudTrackStmt = this.db.prepare(`
+        UPDATE tracks SET
+          path = @path, filename = @filename, title = @title, artist = @artist,
+          album = @album, duration = @duration, format = @format,
+          file_size = @fileSize, date_modified = @dateModified,
+          album_artist = @albumArtist, composer = @composer, genre = @genre, year = @year,
+          track_number = @trackNumber, total_tracks = @totalTracks,
+          disc_number = @discNumber, total_discs = @totalDiscs,
+          codec = CASE WHEN @sameContent THEN codec ELSE NULL END,
+          bitrate = CASE WHEN @sameContent THEN bitrate ELSE @bitrate END,
+          sample_rate = CASE WHEN @sameContent THEN sample_rate ELSE NULL END,
+          bit_depth = CASE WHEN @sameContent THEN bit_depth ELSE NULL END,
+          channels = CASE WHEN @sameContent THEN channels ELSE NULL END,
+          album_id = @albumId, artist_id = @artistId, genre_id = @genreId,
+          provider = 'onedrive', drive_id = @driveId, item_id = @itemId,
+          etag = @etag, remote_path = @remotePath, quickxor_hash = @quickXorHash
+        WHERE id = @id
+      `)
+    }
+    return this.updateCloudTrackStmt
+  }
+
   private updateCloudTrack(
+    statement: Statement,
     existing: ExistingCloudTrack,
     item: DriveItem,
+    metadata: TrackMetadata,
     folder: DbFolder,
     entities: { albumId: number; artistId: number; genreId: number | null },
   ): void {
-    const metadata = audioFacetToMetadata(item)
     const nextHash = item.file?.hashes?.quickXorHash ?? null
     const nextEtag = item.eTag ?? item.cTag ?? null
     const sameContent = nextHash != null && existing.quickxor_hash === nextHash
       || nextHash == null && existing.quickxor_hash == null
         && existing.etag === nextEtag && existing.file_size === metadata.fileSize
-    this.db.prepare(`
-      UPDATE tracks SET
-        path = @path, filename = @filename, title = @title, artist = @artist,
-        album = @album, duration = @duration, format = @format,
-        file_size = @fileSize, date_modified = @dateModified,
-        album_artist = @albumArtist, composer = @composer, genre = @genre, year = @year,
-        track_number = @trackNumber, total_tracks = @totalTracks,
-        disc_number = @discNumber, total_discs = @totalDiscs,
-        codec = CASE WHEN @sameContent THEN codec ELSE NULL END,
-        bitrate = CASE WHEN @sameContent THEN bitrate ELSE @bitrate END,
-        sample_rate = CASE WHEN @sameContent THEN sample_rate ELSE NULL END,
-        bit_depth = CASE WHEN @sameContent THEN bit_depth ELSE NULL END,
-        channels = CASE WHEN @sameContent THEN channels ELSE NULL END,
-        album_id = @albumId, artist_id = @artistId, genre_id = @genreId,
-        provider = 'onedrive', drive_id = @driveId, item_id = @itemId,
-        etag = @etag, remote_path = @remotePath, quickxor_hash = @quickXorHash
-      WHERE id = @id
-    `).run({
+    statement.run({
       id: existing.id,
       sameContent: sameContent ? 1 : 0,
       path: `onedrive://${folder.drive_id}/${item.id}`,
@@ -811,8 +888,11 @@ export class OneDriveLibraryService {
   startPolling(intervalMs = POLL_INTERVAL_MS): void {
     if (this.pollTimer) return
     this.enrichmentStopped = false
-    void this.syncAllCloudFolders()
-    this.pollTimer = setInterval(() => void this.syncAllCloudFolders(), intervalMs)
+    void this.syncAllCloudFolders({ periodicPoll: false })
+    this.pollTimer = setInterval(
+      () => void this.syncAllCloudFolders({ periodicPoll: true }),
+      intervalMs,
+    )
   }
 
   async stopPolling(): Promise<void> {
@@ -827,12 +907,17 @@ export class OneDriveLibraryService {
     this.enrichmentJobs.clear()
   }
 
-  async syncAllCloudFolders(): Promise<void> {
+  async syncAllCloudFolders(options: { periodicPoll?: boolean } = {}): Promise<void> {
     for (const folder of this.repos.folders.listAll()) {
       if (folder.provider !== 'onedrive') continue
       try {
-        if (folder.role === 'library') await this.resyncFolder(folder.id)
-        else await this.pollBackupFolder(folder.id)
+        if (folder.role === 'library') {
+          await this.resyncFolder(folder.id, {
+            skipManifestIfUnchanged: options.periodicPoll === true,
+          })
+        } else {
+          await this.pollBackupFolder(folder.id)
+        }
       } catch (error) {
         console.warn(`[cloud] sync failed for ${folder.role} ${folder.id}:`, (error as Error).message)
       }

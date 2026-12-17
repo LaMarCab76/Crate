@@ -1,13 +1,16 @@
 import { WebContentsView, session, type BrowserWindow, type IpcMainInvokeEvent, type Session, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import type { InterfaceGuestRequest, InterfaceGuestResponse, InterfacePackage } from '../../../shared/types/interfaces'
 import { assertInterfaceAssetPath } from '../../../shared/interfaces/validation'
 import { boundedJson, validateGuestRequest } from './guestPolicy'
 
 const CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: crate://artwork; font-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'"
 const MIME_TYPES: Record<string, string> = { html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', woff: 'font/woff', woff2: 'font/woff2' }
+const CONTENT_ADDRESSED_ARTWORK = /^[a-f0-9]{40}\.(?:png|jpe?g|webp|gif)$/i
 
 /** A separate, ephemeral session owns only the package assets and restricted SDK. */
 export class InterfaceRuntime {
@@ -68,14 +71,18 @@ export class InterfaceRuntime {
     guestSession.webRequest.onBeforeRequest((details, callback) => {
       callback({ cancel: !details.url.startsWith(`${origin}/`) && !details.url.startsWith('crate://artwork/') && !details.url.startsWith('data:') && !details.url.startsWith('blob:') })
     })
-    guestSession.protocol.handle('crate', request => {
+    guestSession.protocol.handle('crate', async request => {
       try {
         const url = new URL(request.url)
         const filename = decodeURIComponent(url.pathname.slice(1))
         if (url.hostname !== 'artwork' || !/^[a-zA-Z0-9_. -]+$/.test(filename) || filename.includes('..') || !/\.(?:png|jpe?g|webp|gif)$/i.test(filename)) return new Response('Forbidden', { status: 403 })
-        const path = join(this.artworkDirectory, filename)
-        if (statSync(path).size > 8 * 1024 * 1024) return new Response('Too large', { status: 413 })
-        return new Response(new Uint8Array(readFileSync(path)), { headers: { 'Content-Type': MIME_TYPES[filename.split('.').pop()?.toLowerCase() ?? ''] ?? 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' } })
+        const filePath = join(this.artworkDirectory, filename)
+        const info = await stat(filePath)
+        if (!info.isFile()) return new Response('Not found', { status: 404 })
+        if (info.size > 8 * 1024 * 1024) return new Response('Too large', { status: 413 })
+        const body = Readable.toWeb(createReadStream(filePath)) as ConstructorParameters<typeof Response>[0]
+        const cacheControl = CONTENT_ADDRESSED_ARTWORK.test(filename) ? 'private, max-age=31536000, immutable' : 'no-store'
+        return new Response(body, { headers: { 'Content-Type': MIME_TYPES[filename.split('.').pop()?.toLowerCase() ?? ''] ?? 'image/jpeg', 'Content-Length': String(info.size), 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl } })
       } catch { return new Response('Not found', { status: 404 }) }
     })
     guestSession.protocol.handle('crate-interface', request => {
@@ -155,16 +162,17 @@ export class InterfaceRuntime {
   }
 
   updateState(snapshot: unknown): void {
-    this.state = boundedJson(snapshot, 1024 * 1024)
     // The host publishes only after subscribing to onRequest. Guest scripts may
     // start before React during application startup, so retain their requests.
     this.hostReady = true
     for (const pending of this.pending.values()) {
       if (pending.delivered) continue
       pending.delivered = true
-      this.win.webContents.send('interfaces:request', pending.request)
+      if (!this.win.isDestroyed()) this.win.webContents.send('interfaces:request', pending.request)
     }
-    if (this.view && !this.view.webContents.isDestroyed()) this.view.webContents.send('interface-guest:state', this.guestState())
+    if (!this.view || this.view.webContents.isDestroyed()) return
+    this.state = boundedJson(snapshot, 1024 * 1024)
+    this.view.webContents.send('interface-guest:state', this.guestState())
   }
 
   private guestState(): unknown {
@@ -253,6 +261,7 @@ export class InterfaceRuntime {
     this.requestTimes = []
     this.guestUrl = null
     this.capabilities = []
+    this.state = null
     if (view) {
       if (!this.win.isDestroyed()) this.win.contentView.removeChildView(view)
       const contents = view.webContents

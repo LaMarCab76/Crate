@@ -1,5 +1,4 @@
-import { InterfaceManager } from '../interfaces/InterfaceManager'
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
 import type { ArtistCreditSource, PlayerTintSource, Tweak } from '@renderer/stores/settingsStore'
 import type { DbFolder } from '@shared/types/db'
 import { useEqStore } from '@renderer/stores/eqStore'
@@ -12,8 +11,6 @@ import {
 } from '@shared/constants/leveler'
 import { Icon } from '@renderer/components/Icon'
 import { ModalShell } from '@renderer/components/ModalShell'
-import { LibraryLocationsPanel } from '@renderer/components/LibraryLocationsPanel'
-import { FolderRemovalConfirmModal } from '@renderer/components/FolderRemovalConfirmModal'
 import type { DeviceConnectTarget } from '@renderer/components/DeviceConnectModal'
 import { useDeviceStore } from '@renderer/stores/deviceStore'
 import { useFolders, useLibraryStore } from '@renderer/stores/libraryStore'
@@ -23,7 +20,6 @@ import {
   EQ_MIN_BAND_COUNT,
   eqBandLabels,
 } from '@shared/constants/equalizer'
-import { EqGraph } from '@renderer/components/EqGraph'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
 import { LYRICS_OFFSET_LIMIT_MS, clampLyricsOffsetMs } from '@shared/lyrics/lrc'
 import type {
@@ -35,6 +31,19 @@ import type {
 } from '@shared/types/ipc-contract'
 import { COLOR_PRESETS } from '@renderer/utils/colorPresets'
 import { clearPlaybackTableBarsMemoryCache } from '@renderer/utils/playbackTableBars'
+
+const InterfaceManager = lazy(() =>
+  import('../interfaces/InterfaceManager').then(m => ({ default: m.InterfaceManager }))
+)
+const LibraryLocationsPanel = lazy(() =>
+  import('@renderer/components/LibraryLocationsPanel').then(m => ({ default: m.LibraryLocationsPanel }))
+)
+const FolderRemovalConfirmModal = lazy(() =>
+  import('@renderer/components/FolderRemovalConfirmModal').then(m => ({ default: m.FolderRemovalConfirmModal }))
+)
+const EqGraph = lazy(() =>
+  import('@renderer/components/EqGraph').then(m => ({ default: m.EqGraph }))
+)
 
 function activateSwitchFromKeyboard(event: KeyboardEvent<HTMLElement>, action: () => void): void {
   if (event.key !== 'Enter' && event.key !== ' ') return
@@ -368,13 +377,15 @@ function LibraryFoldersPanel() {
         )}
       </div>
       {removeTarget && (
-        <FolderRemovalConfirmModal
-          folder={removeTarget}
-          onClose={() => setRemoveTarget(null)}
-          onRemoved={() => {
-            if (scanningId === removeTarget.id) setScanningId(null)
-          }}
-        />
+        <Suspense fallback={null}>
+          <FolderRemovalConfirmModal
+            folder={removeTarget}
+            onClose={() => setRemoveTarget(null)}
+            onRemoved={() => {
+              if (scanningId === removeTarget.id) setScanningId(null)
+            }}
+          />
+        </Suspense>
       )}
     </section>
   )
@@ -1002,7 +1013,9 @@ function LibrariesSection({
 }) {
   return (
     <>
-      <LibraryLocationsPanel />
+      <Suspense fallback={null}>
+        <LibraryLocationsPanel />
+      </Suspense>
       <LibraryVolumeClassificationPanel onConnectDevice={onConnectDevice} />
       <section className="set-section">
         <h2>Estado portable y registro</h2>
@@ -1248,7 +1261,7 @@ export function SettingsView({ tweak, setTweak, activeTab, playbackSubTab, onCon
       <div id="settings-content">
         {activeTab === 'apariencia' ? (
           <><AppearanceSection tweak={tweak} setTweak={setTweak} />
-          <InterfaceManager /></>
+          <Suspense fallback={null}><InterfaceManager /></Suspense></>
         ) : activeTab === 'reproduccion' ? (
           <div className="settings-tab-content">
             {playbackSubTab === 'general' ? (
@@ -1679,16 +1692,18 @@ function EqPanel() {
       <div className="eq-graph" style={{ opacity: enabled ? 1 : 0.45 }}>
         {/* Unified surface: live spectrum + EQ-response curve, with the sliders
             exposing only their thumbs until drag darkens the spectrum. */}
-        <EqGraph
-          enabled={enabled}
-          bands={bands}
-          bandCount={bandCount}
-          labels={labels}
-          labelStep={labelStep}
-          playing={isPlaying}
-          hasTrack={hasTrack}
-          onSetBand={(i, g) => { void setBand(i, g) }}
-        />
+        <Suspense fallback={null}>
+          <EqGraph
+            enabled={enabled}
+            bands={bands}
+            bandCount={bandCount}
+            labels={labels}
+            labelStep={labelStep}
+            playing={isPlaying}
+            hasTrack={hasTrack}
+            onSetBand={(i, g) => { void setBand(i, g) }}
+          />
+        </Suspense>
         <div className="eq-preset-row">
           <label className="eq-preset-control">
             <span>Preset</span>

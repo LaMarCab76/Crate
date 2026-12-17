@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SpectrumVisualizer } from './SpectrumVisualizer'
+import { useEqStore } from '@renderer/stores/eqStore'
 import {
   EQ_GAIN_MAX,
   EQ_GAIN_MIN,
@@ -48,6 +49,7 @@ interface EqGraphProps {
   playing: boolean
   hasTrack: boolean
   onSetBand: (index: number, gain: number) => void
+  onPreviewBand?: (index: number, gain: number) => void
 }
 
 export function EqGraph({
@@ -59,44 +61,103 @@ export function EqGraph({
   playing,
   hasTrack,
   onSetBand,
+  onPreviewBand,
 }: EqGraphProps) {
   // Authoritative "the user is editing" flag. A native range drag captures the
   // pointer, so it can leave the box mid-gesture; this keeps the reveal up until
   // the pointer is actually released, regardless of where that happens.
   const [interacting, setInteracting] = useState(false)
   // The band currently being dragged + its live gain, fed straight from the
-  // range input's onChange (no need to wait for eqStore.setBand's async IPC
-  // round-trip to refresh `bands`). Drives the floating dB readout.
+  // range input's onChange (previewBand streams to the audio engine without
+  // persisting on every drag tick; onSetBand commits on pointer release).
   const [active, setActive] = useState<{ index: number; gain: number } | null>(null)
+  // Keeps the committed thumb/curve position steady until eqStore's async
+  // setBand IPC refreshes `bands`.
+  const [draft, setDraft] = useState<{ index: number; gain: number } | null>(null)
+
+  const pointerDraggingRef = useRef(false)
+  const pendingCommitRef = useRef<{ index: number; gain: number } | null>(null)
+  const previewRafRef = useRef<number | null>(null)
+  const pendingPreviewRef = useRef<{ index: number; gain: number } | null>(null)
+  const onSetBandRef = useRef(onSetBand)
+  onSetBandRef.current = onSetBand
+  const onPreviewBandRef = useRef(onPreviewBand)
+  onPreviewBandRef.current = onPreviewBand
+
+  const cancelPendingPreview = useCallback(() => {
+    if (previewRafRef.current != null) {
+      cancelAnimationFrame(previewRafRef.current)
+      previewRafRef.current = null
+    }
+    pendingPreviewRef.current = null
+  }, [])
+
+  const schedulePreviewBand = useCallback((index: number, gain: number) => {
+    pendingPreviewRef.current = { index, gain }
+    if (previewRafRef.current != null) return
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = null
+      const pending = pendingPreviewRef.current
+      if (!pending) return
+      pendingPreviewRef.current = null
+      if (onPreviewBandRef.current) {
+        onPreviewBandRef.current(pending.index, pending.gain)
+      } else {
+        void useEqStore.getState().previewBand(pending.index, pending.gain)
+      }
+    })
+  }, [])
+
+  useEffect(() => () => {
+    cancelPendingPreview()
+  }, [cancelPendingPreview])
+
+  useEffect(() => {
+    setDraft(null)
+  }, [bands])
+
   useEffect(() => {
     if (!interacting) return
-    const end = () => { setInteracting(false); setActive(null) }
+    const end = () => {
+      pointerDraggingRef.current = false
+      cancelPendingPreview()
+      const pending = pendingCommitRef.current
+      pendingCommitRef.current = null
+      if (pending) {
+        onSetBandRef.current(pending.index, pending.gain)
+      }
+      setInteracting(false)
+      setActive(null)
+    }
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
     return () => {
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
     }
-  }, [interacting])
+  }, [cancelPendingPreview, interacting])
 
-  // Defer mounting the spectrum (≈ bandCount × FULL_VIZ_SEGMENTS LED nodes) until
-  // one frame after the panel paints, so opening Settings → Equalizer doesn't pay
-  // that layout + composite spike on the navigation frame (it was a source of an
-  // intermittent freeze on entry). The box keeps its size meanwhile, so nothing
-  // shifts when the bars fill in.
+  // Defer mounting the spectrum until one frame after the panel paints so
+  // opening Settings → Equalizer keeps the navigation frame lightweight.
   const [spectrumReady, setSpectrumReady] = useState(false)
   useEffect(() => {
     const id = requestAnimationFrame(() => setSpectrumReady(true))
     return () => cancelAnimationFrame(id)
   }, [])
 
+  const effectiveGain = useCallback((i: number): number => {
+    if (active && active.index === i) return active.gain
+    if (draft && draft.index === i) return draft.gain
+    return bands[i] ?? 0
+  }, [active, bands, draft])
+
   const curvePoints = useMemo(
     () =>
       Array.from({ length: bandCount }, (_, i) => {
         const x = ((i + 0.5) / bandCount) * 100
-        return `${x.toFixed(2)},${gainToY(bands[i] ?? 0).toFixed(2)}`
+        return `${x.toFixed(2)},${gainToY(effectiveGain(i)).toFixed(2)}`
       }).join(' '),
-    [bands, bandCount],
+    [bandCount, effectiveGain],
   )
 
   return (
@@ -144,10 +205,11 @@ export function EqGraph({
 
       <div
         className="eq-unified-bands"
+        onPointerDownCapture={() => { pointerDraggingRef.current = true }}
         onPointerDown={() => setInteracting(true)}
       >
         {labels.map((label, i) => {
-          const gain = bands[i] ?? 0
+          const gain = effectiveGain(i)
           return (
             <div key={i} className="eq-band">
               <input
@@ -160,7 +222,16 @@ export function EqGraph({
                 onChange={e => {
                   const value = parseFloat(e.target.value)
                   setActive({ index: i, gain: value })
-                  onSetBand(i, value)
+                  setDraft({ index: i, gain: value })
+                  if (pointerDraggingRef.current) {
+                    pendingCommitRef.current = { index: i, gain: value }
+                    schedulePreviewBand(i, value)
+                  } else {
+                    onSetBand(i, value)
+                  }
+                }}
+                onBlur={() => {
+                  if (!pointerDraggingRef.current) setActive(null)
                 }}
                 title={`${label} Hz: ${gain > 0 ? '+' : ''}${gain.toFixed(1)} dB`}
                 style={VERTICAL_SLIDER_STYLE}

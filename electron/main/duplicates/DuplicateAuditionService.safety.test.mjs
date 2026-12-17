@@ -55,3 +55,26 @@ test('only close clears and restores the main-player snapshot', () => {
   assert.match(source, /restoreMainPlayback\(engine, snapshot, stillExists\)/)
   assert.match(source, /releaseCandidate\(false\)/)
 })
+
+test('audition progress timer only polls while playing and updatePositions avoids a 3rd status FFI call', () => {
+  // open() transitions to paused and must not start the 150ms polling timer.
+  const openMatch = source.match(/async open\([\s\S]*?^\s{2}\}/m)
+  assert.ok(openMatch)
+  assert.doesNotMatch(openMatch[0], /startProgress\(\)/)
+
+  // pause() stops the progress timer immediately.
+  const pauseMatch = source.match(/pause\(\): DuplicateAuditionState \{[\s\S]*?^\s{2}\}/m)
+  assert.ok(pauseMatch)
+  assert.match(pauseMatch[0], /this\.stopProgress\(\)/)
+
+  // startProgress() guards on status !== 'playing' and stops itself.
+  const startMatch = source.match(/private startProgress\(\): void \{[\s\S]*?^\s{2}\}/m)
+  assert.ok(startMatch)
+  assert.match(startMatch[0], /if \(this\.state\.status !== 'playing'\) \{\s*this\.stopProgress\(\)\s*return\s*\}/)
+
+  // updatePositions() reads left and right status once each and stops progress when playback finishes.
+  const updateMatch = source.match(/private updatePositions\(\): void \{[\s\S]*?^\s{2}\}/m)
+  assert.ok(updateMatch)
+  assert.equal((updateMatch[0].match(/\.player\.status\(\)/g) ?? []).length, 2)
+  assert.match(updateMatch[0], /if \(finishedPlaying\) this\.stopProgress\(\)/)
+})

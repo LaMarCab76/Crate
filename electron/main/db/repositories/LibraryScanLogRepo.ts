@@ -33,14 +33,18 @@ interface AddEventArgs {
 }
 
 export class LibraryScanLogRepo {
-  private db: BetterSqliteDatabase
   private stmtByRunId: Statement
   private stmtStartRun: Statement
   private stmtFinishRun: Statement
   private stmtAddEvent: Statement
+  private stmtListRunsByFolder: Statement
+  private stmtListRunsAll: Statement
+  private stmtListEventsByFolder: Statement
+  private stmtListEventsAll: Statement
+  private stmtPurgeRunsOlderThan: Statement
+  private txAddEvents: (batch: AddEventArgs[]) => void
 
   constructor(db: BetterSqliteDatabase) {
-    this.db = db
     this.stmtByRunId = db.prepare<[number], LibraryScanRun>(`
       SELECT
         id,
@@ -80,6 +84,76 @@ export class LibraryScanLogRepo {
         @runId, @folderId, @type, @path, @title, @detail, @occurredAt
       )
     `)
+    this.stmtListRunsByFolder = db.prepare<[number, number], LibraryScanRun>(`
+      SELECT
+        id,
+        folder_id AS folderId,
+        reason,
+        status,
+        started_at AS startedAt,
+        finished_at AS finishedAt,
+        added,
+        updated,
+        removed,
+        skipped,
+        error
+      FROM library_scan_runs
+      WHERE folder_id = ?
+      ORDER BY started_at DESC
+      LIMIT ?
+    `)
+    this.stmtListRunsAll = db.prepare<[number], LibraryScanRun>(`
+      SELECT
+        id,
+        folder_id AS folderId,
+        reason,
+        status,
+        started_at AS startedAt,
+        finished_at AS finishedAt,
+        added,
+        updated,
+        removed,
+        skipped,
+        error
+      FROM library_scan_runs
+      ORDER BY started_at DESC
+      LIMIT ?
+    `)
+    this.stmtListEventsByFolder = db.prepare<[number, number], LibraryScanEvent>(`
+      SELECT
+        id,
+        run_id AS runId,
+        folder_id AS folderId,
+        type,
+        path,
+        title,
+        detail,
+        occurred_at AS occurredAt
+      FROM library_scan_events
+      WHERE folder_id = ?
+      ORDER BY occurred_at DESC
+      LIMIT ?
+    `)
+    this.stmtListEventsAll = db.prepare<[number], LibraryScanEvent>(`
+      SELECT
+        id,
+        run_id AS runId,
+        folder_id AS folderId,
+        type,
+        path,
+        title,
+        detail,
+        occurred_at AS occurredAt
+      FROM library_scan_events
+      ORDER BY occurred_at DESC
+      LIMIT ?
+    `)
+    this.stmtPurgeRunsOlderThan = db.prepare<[number]>(
+      `DELETE FROM library_scan_runs WHERE started_at < ?`,
+    )
+    this.txAddEvents = db.transaction((batch: AddEventArgs[]) => {
+      for (const event of batch) this.addEvent(event)
+    })
   }
 
   startRun(args: StartRunArgs): LibraryScanRun {
@@ -123,104 +197,29 @@ export class LibraryScanLogRepo {
 
   addEvents(events: AddEventArgs[]): void {
     if (events.length === 0) return
-    const tx = this.db.transaction((batch: AddEventArgs[]) => {
-      for (const event of batch) this.addEvent(event)
-    })
-    tx(events)
+    this.txAddEvents(events)
   }
 
   listRuns(folderId: number | null, limit: number): LibraryScanRun[] {
     const cappedLimit = Math.min(Math.max(limit, 1), 500)
     if (folderId != null) {
-      return this.db
-        .prepare<[number, number], LibraryScanRun>(`
-          SELECT
-            id,
-            folder_id AS folderId,
-            reason,
-            status,
-            started_at AS startedAt,
-            finished_at AS finishedAt,
-            added,
-            updated,
-            removed,
-            skipped,
-            error
-          FROM library_scan_runs
-          WHERE folder_id = ?
-          ORDER BY started_at DESC
-          LIMIT ?
-        `)
-        .all(folderId, cappedLimit) as LibraryScanRun[]
+      return this.stmtListRunsByFolder.all(folderId, cappedLimit) as LibraryScanRun[]
     }
-
-    return this.db
-      .prepare<[number], LibraryScanRun>(`
-        SELECT
-          id,
-          folder_id AS folderId,
-          reason,
-          status,
-          started_at AS startedAt,
-          finished_at AS finishedAt,
-          added,
-          updated,
-          removed,
-          skipped,
-          error
-        FROM library_scan_runs
-        ORDER BY started_at DESC
-        LIMIT ?
-      `)
-      .all(cappedLimit) as LibraryScanRun[]
+    return this.stmtListRunsAll.all(cappedLimit) as LibraryScanRun[]
   }
 
   listEvents(folderId: number | null, limit: number): LibraryScanEvent[] {
     const cappedLimit = Math.min(Math.max(limit, 1), 1000)
     if (folderId != null) {
-      return this.db
-        .prepare<[number, number], LibraryScanEvent>(`
-          SELECT
-            id,
-            run_id AS runId,
-            folder_id AS folderId,
-            type,
-            path,
-            title,
-            detail,
-            occurred_at AS occurredAt
-          FROM library_scan_events
-          WHERE folder_id = ?
-          ORDER BY occurred_at DESC
-          LIMIT ?
-        `)
-        .all(folderId, cappedLimit) as LibraryScanEvent[]
+      return this.stmtListEventsByFolder.all(folderId, cappedLimit) as LibraryScanEvent[]
     }
-
-    return this.db
-      .prepare<[number], LibraryScanEvent>(`
-        SELECT
-          id,
-          run_id AS runId,
-          folder_id AS folderId,
-          type,
-          path,
-          title,
-          detail,
-          occurred_at AS occurredAt
-        FROM library_scan_events
-        ORDER BY occurred_at DESC
-        LIMIT ?
-      `)
-      .all(cappedLimit) as LibraryScanEvent[]
+    return this.stmtListEventsAll.all(cappedLimit) as LibraryScanEvent[]
   }
 
   purgeOlderThan(retentionDays: number | null): void {
     if (retentionDays == null) return
     const days = Math.max(1, Math.floor(retentionDays))
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1000
-    this.db
-      .prepare<[number]>(`DELETE FROM library_scan_runs WHERE started_at < ?`)
-      .run(cutoff)
+    this.stmtPurgeRunsOlderThan.run(cutoff)
   }
 }

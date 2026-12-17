@@ -1,9 +1,9 @@
-import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import type { Album, Artist } from '@shared/types/library'
 import { Artwork } from '@renderer/components/Artwork'
 import { ListPrefsMenu, SortDirectionButton } from '@renderer/components/ListPrefsMenu'
 import { Icon } from '@renderer/components/Icon'
-import { useListPrefs } from '@renderer/stores/settingsStore'
+import { useListPrefs, useTweakStore } from '@renderer/stores/settingsStore'
 import { useAlbumActions } from '@renderer/components/MediaActions'
 import {
   createListPrefsDefaults,
@@ -17,6 +17,7 @@ import { fmtFileSize, fmtTotal } from '@renderer/utils/format'
 import { toggleArtistFavorite, useArtistByUiId } from '@renderer/stores/libraryStore'
 import { useQueueStore } from '@renderer/stores/queueStore'
 import { ArtistArtworkPicker } from '@renderer/components/ArtistArtworkPicker'
+import { useVirtualGrid } from '@renderer/utils/useVirtualGrid'
 
 interface Props {
   artist: Artist
@@ -25,7 +26,7 @@ interface Props {
 
 interface ArtistAlbumBlockProps {
   album: Album
-  onSelectAlbum?: (al: Album) => void
+  onSelectAlbum: (al: Album) => void
   onOpenAlbumMenu: (event: ReactMouseEvent<HTMLElement>, album: Album) => void
   trackSortBy: ArtistTrackSortBy
   trackSortDir: 'asc' | 'desc'
@@ -52,7 +53,7 @@ function albumSortLabel(value: ArtistAlbumSortBy): string {
   return ALBUM_SORT_OPTIONS.find(option => option.value === value)?.label ?? value
 }
 
-function ArtistAlbumBlock({
+const ArtistAlbumBlock = memo(function ArtistAlbumBlock({
   album: al,
   onSelectAlbum,
   onOpenAlbumMenu,
@@ -65,8 +66,15 @@ function ArtistAlbumBlock({
     () => sortTracks(al.tracks, trackSortBy, trackSortDir),
     [al.tracks, trackSortBy, trackSortDir],
   )
-  const total = tracks.reduce((s, t) => s + t.d, 0)
-  const totalSize = tracks.reduce((s, t) => s + (t.fileSize ?? 0), 0)
+  const { total, totalSize } = useMemo(() => {
+    let dur = 0
+    let size = 0
+    for (let i = 0; i < tracks.length; i++) {
+      dur += tracks[i].d
+      size += tracks[i].fileSize ?? 0
+    }
+    return { total: dur, totalSize: size }
+  }, [tracks])
 
   return (
     <div
@@ -74,19 +82,19 @@ function ArtistAlbumBlock({
       onContextMenu={e => onOpenAlbumMenu(e, al)}
     >
       <div className="aa-head">
-        <div className="aa-art" onClick={() => onSelectAlbum?.(al)} onKeyDown={event => {
+        <div className="aa-art" onClick={() => onSelectAlbum(al)} onKeyDown={event => {
           if (event.key !== 'Enter' && event.key !== ' ') return
           event.preventDefault()
-          onSelectAlbum?.(al)
+          onSelectAlbum(al)
         }} role="button" tabIndex={0}>
-          <Artwork album={al} radius={6} />
+          <Artwork album={al} size={128} radius={6} />
         </div>
         <div className="aa-meta">
           <div className="aa-kicker">{[al.genre, al.year].filter(Boolean).join(' · ')}</div>
-          <div className="aa-title" onClick={() => onSelectAlbum?.(al)} onKeyDown={event => {
+          <div className="aa-title" onClick={() => onSelectAlbum(al)} onKeyDown={event => {
             if (event.key !== 'Enter' && event.key !== ' ') return
             event.preventDefault()
-            onSelectAlbum?.(al)
+            onSelectAlbum(al)
           }} role="button" tabIndex={0}>
             {al.title}
           </div>
@@ -116,7 +124,39 @@ function ArtistAlbumBlock({
       />
     </div>
   )
-}
+})
+
+const ArtistGridAlbumCard = memo(function ArtistGridAlbumCard({
+  album: al,
+  onSelectAlbum,
+  onOpenAlbumMenu,
+}: {
+  album: Album
+  onSelectAlbum: (al: Album) => void
+  onOpenAlbumMenu: (event: ReactMouseEvent<HTMLElement>, album: Album) => void
+}) {
+  return (
+    <div
+      className="card"
+      onClick={() => onSelectAlbum(al)}
+      onKeyDown={event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        onSelectAlbum(al)
+      }}
+      onContextMenu={e => onOpenAlbumMenu(e, al)}
+      role="button"
+      tabIndex={0}
+    >
+      <div className="art">
+        <Artwork album={al} size={220} radius={6} />
+        <div className="play-overlay"><div className="pb"><Icon name="play" size={14} /></div></div>
+      </div>
+      <div className="ti">{al.title}</div>
+      <div className="su">{al.year} · {al.tracks.length} tracks</div>
+    </div>
+  )
+})
 
 export function ArtistView({ artist, onSelectAlbum }: Props) {
   const [mode, setMode] = useState<'discography' | 'albums'>('discography')
@@ -125,24 +165,56 @@ export function ArtistView({ artist, onSelectAlbum }: Props) {
   const ar = fresh ?? artist
   const albumActions = useAlbumActions()
   const [prefs, setPrefs] = useListPrefs('artist')
+  const layout = useTweakStore(s => s.tweak.layout)
   const defaults = useMemo(() => createListPrefsDefaults(), [])
-  const allTracks = ar.albums.flatMap(a => a.tracks)
   const playNow = useQueueStore(state => state.playNow)
   const playShuffled = useQueueStore(state => state.playShuffled)
 
-  const sortedAlbums = useMemo(
-    () => sortArtistAlbums(ar.albums, prefs.albumSortBy, prefs.albumSortDir),
-    [ar.albums, prefs.albumSortBy, prefs.albumSortDir],
+  const allTracks = useMemo(
+    () => (ar ? ar.albums.flatMap(a => a.tracks) : []),
+    [ar],
   )
 
-  const totalPlays = allTracks.reduce((s, t) => s + t.plays, 0)
+  const sortedAlbums = useMemo(
+    () => (ar ? sortArtistAlbums(ar.albums, prefs.albumSortBy, prefs.albumSortDir) : []),
+    [ar, prefs.albumSortBy, prefs.albumSortDir],
+  )
+
+  const totalPlays = useMemo(
+    () => allTracks.reduce((s, t) => s + t.plays, 0),
+    [allTracks],
+  )
+
+  const { setContainer: setGridContainer, setGrid, window: vgrid } = useVirtualGrid(
+    mode === 'albums' ? sortedAlbums.length : 0,
+    { layoutKey: layout },
+  )
+
+  const onSelectAlbumRef = useRef(onSelectAlbum)
+  onSelectAlbumRef.current = onSelectAlbum
+  const openAlbumMenuRef = useRef(albumActions.openAlbumMenu)
+  openAlbumMenuRef.current = albumActions.openAlbumMenu
+
+  const handleSelectAlbum = useCallback((al: Album) => {
+    onSelectAlbumRef.current?.(al)
+  }, [])
+
+  const handleOpenAlbumMenu = useCallback((e: ReactMouseEvent<HTMLElement>, al: Album) => {
+    openAlbumMenuRef.current(e, al)
+  }, [])
+
   if (!ar) return null
+
+  const renderedGridAlbums = mode === 'albums' ? sortedAlbums.slice(vgrid.start, vgrid.end) : sortedAlbums
+  const gridContainerStyle = vgrid.padTop > 0 || vgrid.padBottom > 0
+    ? { paddingTop: vgrid.padTop, paddingBottom: vgrid.padBottom }
+    : undefined
 
   return (
     <div className="artist-page">
       <div className="artist-hero">
         <div className="bg">
-          <Artwork album={ar} radius={0} />
+          <Artwork album={ar} size={512} radius={0} eager />
         </div>
         {ar.dbId != null && (
           <button
@@ -245,31 +317,24 @@ export function ArtistView({ artist, onSelectAlbum }: Props) {
           <ArtistAlbumBlock
             key={al.id}
             album={al}
-            onSelectAlbum={onSelectAlbum}
-            onOpenAlbumMenu={albumActions.openAlbumMenu}
+            onSelectAlbum={handleSelectAlbum}
+            onOpenAlbumMenu={handleOpenAlbumMenu}
             trackSortBy={prefs.trackSortBy}
             trackSortDir={prefs.trackSortDir}
           />
         ))
       ) : (
-        <div className="artist-grid grid">
-          {sortedAlbums.map(al => (
-            <div
-              key={al.id}
-              className="card"
-              onClick={() => onSelectAlbum?.(al)}
-              onContextMenu={e => albumActions.openAlbumMenu(e, al)}
-              role="button"
-              tabIndex={0}
-            >
-              <div className="art">
-                <Artwork album={al} radius={6} />
-                <div className="play-overlay"><div className="pb"><Icon name="play" size={14} /></div></div>
-              </div>
-              <div className="ti">{al.title}</div>
-              <div className="su">{al.year} · {al.tracks.length} tracks</div>
-            </div>
-          ))}
+        <div ref={setGridContainer} style={gridContainerStyle}>
+          <div className="artist-grid grid" ref={setGrid}>
+            {renderedGridAlbums.map(al => (
+              <ArtistGridAlbumCard
+                key={al.id}
+                album={al}
+                onSelectAlbum={handleSelectAlbum}
+                onOpenAlbumMenu={handleOpenAlbumMenu}
+              />
+            ))}
+          </div>
         </div>
       )}
       {artworkPickerOpen && <ArtistArtworkPicker artist={ar} onClose={() => setArtworkPickerOpen(false)} />}

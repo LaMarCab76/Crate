@@ -144,25 +144,22 @@ function remoteFolder(driveId: string, item: DriveItem): RemoteFolderEntry {
 }
 
 export function registerCloudChannel(): void {
-  const auth = getOneDriveAuth()
-  const store = getOneDriveCredentialStore()
-
   ipcMain.handle('cloud:account:status', () => accountStatus())
   ipcMain.handle('cloud:account:connect', async () => {
-    await auth.connect()
+    await getOneDriveAuth().connect()
     return broadcastAccountStatus()
   })
   ipcMain.handle('cloud:account:disconnect', async () => {
-    await auth.disconnect()
+    await getOneDriveAuth().disconnect()
     return broadcastAccountStatus()
   })
   ipcMain.handle('cloud:account:setClientId', async (_event, clientId: unknown) => {
-    store.setClientId(assertNonEmptyString(clientId, 'client id'))
+    getOneDriveCredentialStore().setClientId(assertNonEmptyString(clientId, 'client id'))
     return broadcastAccountStatus()
   })
 
-  ipcMain.handle('cloud:prefs:get', () => store.getPrefs())
-  ipcMain.handle('cloud:prefs:set', (_event, value: unknown) => store.setPrefs(prefsPatch(value)))
+  ipcMain.handle('cloud:prefs:get', () => getOneDriveCredentialStore().getPrefs())
+  ipcMain.handle('cloud:prefs:set', (_event, value: unknown) => getOneDriveCredentialStore().setPrefs(prefsPatch(value)))
 
   ipcMain.handle('cloud:folders:listRemote', async (
     _event,
@@ -184,7 +181,7 @@ export function registerCloudChannel(): void {
     legacyRemotePath: unknown,
   ) => {
     const request = addRequest(value, legacyItemId, legacyName, legacyRemotePath)
-    const account = await auth.getAccount()
+    const account = await getOneDriveAuth().getAccount()
     if (!account) throw new Error('Connect OneDrive before adding a cloud library.')
     let name = request.name
     let remotePath = request.remotePath

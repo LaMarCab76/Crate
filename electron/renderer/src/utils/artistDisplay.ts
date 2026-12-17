@@ -3,6 +3,7 @@ import type { Album, Artist, Pattern, Track } from '@shared/types/library'
 export type ArtistCreditSource = 'album' | 'both' | 'track'
 
 const PATTERNS: Pattern[] = ['circles', 'sun', 'rays', 'grid', 'wave', 'stripes', 'rings', 'half', 'diag', 'lines']
+const ALBUM_TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
 
 interface ArtistAccumulator {
   base?: Artist
@@ -49,7 +50,7 @@ function compareAlbums(a: Album, b: Album): number {
   if (a.year !== b.year) return b.year - a.year
   const byAdded = (b.added || '').localeCompare(a.added || '')
   if (byAdded !== 0) return byAdded
-  return a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
+  return ALBUM_TITLE_COLLATOR.compare(a.title, b.title)
 }
 
 function countTracks(albums: Album[]): number {
@@ -124,12 +125,40 @@ export function buildDisplayedArtists(
   }
 
   if (source === 'track' || source === 'both') {
+    // Single O(T) pass indexing each album's credited tracks by artistId,
+    // preserving both album order and within-album track order.
+    const albumsByArtistId = new Map<string, Array<{ album: Album; tracks: Track[] }>>()
+    for (const album of albums) {
+      let tracksByArtistInAlbum: Map<string, Track[]> | null = null
+      for (const track of album.tracks) {
+        const artistId = track.artistId
+        if (!artistId) continue
+        if (!tracksByArtistInAlbum) tracksByArtistInAlbum = new Map<string, Track[]>()
+        let credited = tracksByArtistInAlbum.get(artistId)
+        if (!credited) {
+          credited = []
+          tracksByArtistInAlbum.set(artistId, credited)
+        }
+        credited.push(track)
+      }
+      if (!tracksByArtistInAlbum) continue
+      for (const [artistId, creditedTracks] of tracksByArtistInAlbum) {
+        let artistAlbums = albumsByArtistId.get(artistId)
+        if (!artistAlbums) {
+          artistAlbums = []
+          albumsByArtistId.set(artistId, artistAlbums)
+        }
+        artistAlbums.push({ album, tracks: creditedTracks })
+      }
+    }
+
     for (const artist of trackArtists) {
       const entry = ensureEntry(artist.name, artist)
       if (!entry) continue
-      for (const album of albums) {
-        const creditedTracks = album.tracks.filter(track => track.artistId === artist.id)
-        addAlbum(entry, album, creditedTracks)
+      const creditedAlbums = albumsByArtistId.get(artist.id)
+      if (!creditedAlbums) continue
+      for (const { album, tracks } of creditedAlbums) {
+        addAlbum(entry, album, tracks)
       }
     }
   }

@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
   ACTIVITY_MAX_ITEMS,
+  ACTIVITY_STORAGE_KEY,
   activityActionIdsFor,
   activityFromAppUpdateState,
   activityFromDuplicateProgress,
@@ -11,6 +12,7 @@ import {
   activityFromUnknownVolume,
   activityProgress,
   duplicateSummaryReadState,
+  flushPersistedActivityCenterState,
   hydrateActivityItems,
   isActiveActivityStatus,
   primaryActivityActionIdFor,
@@ -22,6 +24,7 @@ import {
   shouldShowLibraryActivity,
   syncUnknownVolumeActivities,
   upsertActivityItem,
+  useActivityCenterStore,
 } from './activityCenterStore.ts'
 
 function baseActivity(id, status = 'running', updatedAt = 1000) {
@@ -593,4 +596,47 @@ test('reconciling folder cleanup activities expires answered questions and resto
   assert.equal(gone.status, 'info')
   assert.deepEqual(gone.actionIds, [])
   assert.deepEqual(pending.actionIds, ['confirm-folder-cleanup', 'keep-folder-cleanup'])
+})
+
+test('activity center debounces localStorage writes and flushes on demand / pagehide', () => {
+  const prevWindow = globalThis.window
+  const writes = []
+  const listeners = new Map()
+  const storage = new Map()
+  globalThis.window = {
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => {
+        writes.push({ key, value })
+        storage.set(key, value)
+      },
+      removeItem: key => storage.delete(key),
+    },
+    addEventListener: (event, fn) => listeners.set(event, fn),
+    removeEventListener: event => listeners.delete(event),
+  }
+  try {
+    useActivityCenterStore.setState({ items: [], open: false, pinned: false, fullscreen: false })
+    for (let i = 1; i <= 5; i++) {
+      useActivityCenterStore.getState().upsert({
+        id: 'import:1',
+        category: 'library',
+        status: 'running',
+        title: 'Import',
+        progress: activityProgress(i, 5),
+      })
+    }
+    assert.equal(writes.length, 0, 'rapid upserts must not write synchronously to localStorage')
+    assert.ok(listeners.has('beforeunload') && listeners.has('pagehide'), 'unload flush listeners should be registered')
+
+    flushPersistedActivityCenterState()
+    assert.equal(writes.length, 1, 'flushing writes one coalesced snapshot')
+    const saved = JSON.parse(storage.get(ACTIVITY_STORAGE_KEY))
+    assert.equal(saved.items[0].progress.completed, 5)
+  } finally {
+    flushPersistedActivityCenterState()
+    useActivityCenterStore.setState({ items: [], open: false, pinned: false, fullscreen: false })
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
 })

@@ -305,3 +305,135 @@ test('migration enforces ordered independent pairs and a score strictly above 60
     db.close()
   }
 })
+
+test('reused tracks query cache once, skip no-op identity updates, and list/get candidates without gunzip', async () => {
+  const db = migratedDatabase()
+  try {
+    const ids = seedPair(db)
+    const repo = new DuplicateRepository(db)
+    const provider = new DeterministicProvider()
+    const service = new DuplicateDetectionService(repo, provider)
+
+    // Verify listEligibleFolderIds matches distinct folderIds of eligible tracks
+    // (excludes empty folders and backup folders).
+    const now = '2026-01-01T00:00:00.000Z'
+    db.prepare(`
+      INSERT INTO folders (name, path, role, backup_source_folder_id, date_added, date_updated)
+      VALUES ('Backup', '/backup', 'backup', 1, ?, ?)
+    `).run(now, now)
+    db.prepare(`
+      INSERT INTO folders (name, path, role, date_added, date_updated)
+      VALUES ('Empty library', '/empty', 'library', ?, ?)
+    `).run(now, now)
+    assert.deepEqual(
+      repo.listEligibleFolderIds(),
+      [...new Set(repo.listEligibleTracks().map(track => track.folderId))],
+    )
+
+    const first = await service.analyze()
+    assert.equal(first.fingerprintsCreated, 2)
+    assert.equal(first.detected, 1)
+
+    // Pin identity timestamps to a sentinel value to verify cached re-runs perform zero UPDATEs.
+    const sentinel = '2020-01-01T00:00:00.000Z'
+    db.prepare(`UPDATE duplicate_track_identities SET updated_at = ?`).run(sentinel)
+
+    let rawCacheLookups = 0
+    let decodedCacheLookups = 0
+    const origRaw = repo.getReusableFingerprintRaw.bind(repo)
+    const origDecoded = repo.getReusableFingerprint.bind(repo)
+    repo.getReusableFingerprintRaw = (...args) => {
+      rawCacheLookups += 1
+      return origRaw(...args)
+    }
+    repo.getReusableFingerprint = (...args) => {
+      decodedCacheLookups += 1
+      return origDecoded(...args)
+    }
+
+    const second = await service.analyze()
+    assert.equal(second.fingerprintsReused, 2)
+    assert.equal(rawCacheLookups, 2, 'each involved cached track should query the cache exactly once')
+    assert.equal(decodedCacheLookups, 0, 'cached runs should not double-query/gunzip via getReusableFingerprint')
+
+    const identityRows = db.prepare(`
+      SELECT track_id, updated_at FROM duplicate_track_identities ORDER BY track_id
+    `).all() as Array<{ track_id: number; updated_at: string }>
+    assert.deepEqual(
+      identityRows.map(row => row.updated_at),
+      [sentinel, sentinel],
+      'ensureIdentity must skip no-op UPDATEs when digest and algorithm are unchanged',
+    )
+
+    // Corrupt fingerprint_blob bytes (non-gzip) while preserving valid metadata:
+    // listCandidates() and getCandidate() must still succeed without calling gunzipSync!
+    const expectedDetail = service.getCandidate(service.listCandidates()[0].id)!
+    db.prepare(`UPDATE duplicate_track_analyses SET fingerprint_blob = X'deadbeef'`).run()
+    const listed = service.listCandidates()
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].id, expectedDetail.id)
+    assert.equal(listed[0].left.id, ids.leftId)
+    assert.equal(listed[0].right.id, ids.rightId)
+    assert.equal(listed[0].recommendedTrackId, ids.rightId)
+    assert.deepEqual(listed[0].left, expectedDetail.left)
+    assert.deepEqual(listed[0].right, expectedDetail.right)
+
+    const detailWithoutGunzip = service.getCandidate(expectedDetail.id)
+    assert.deepEqual(detailWithoutGunzip, expectedDetail)
+  } finally {
+    db.close()
+  }
+})
+
+test('fingerprints uncached tracks with bounded concurrency and respects abort', async () => {
+  const db = migratedDatabase()
+  try {
+    const now = '2026-01-01T00:00:00.000Z'
+    const folderId = Number(db.prepare(`
+      INSERT INTO folders (name, path, date_added, date_updated)
+      VALUES ('Main library', '/music', ?, ?)
+    `).run(now, now).lastInsertRowid)
+    const insertTrack = db.prepare(`
+      INSERT INTO tracks (
+        path, filename, title, artist, album, duration, format,
+        folder_id, file_size, date_modified, date_added
+      ) VALUES (?, ?, ?, ?, ?, 200, 'FLAC', ?, 10000, ?, ?)
+    `)
+    for (let i = 1; i <= 2; i += 1) {
+      insertTrack.run(`/music/a${i}.flac`, `a${i}.flac`, 'Alpha', 'Artist One', `Album ${i}`, folderId, now, now)
+      insertTrack.run(`/music/b${i}.flac`, `b${i}.flac`, 'Beta', 'Artist Two', `Album ${i}`, folderId, now, now)
+    }
+
+    let inFlight = 0
+    let maxInFlight = 0
+    const provider: FingerprintProvider = {
+      algorithm: 'test-concurrent',
+      algorithmVersion: '1',
+      async fingerprint(source) {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise(resolve => setTimeout(resolve, 25))
+        inFlight -= 1
+        const base = source.locator.includes('/a') ? 0x11111111 : 0x22222222
+        return {
+          algorithm: 'test-concurrent',
+          algorithmVersion: '1',
+          framesPerSecond: 1,
+          durationSeconds: 10,
+          frames: Uint32Array.from({ length: 10 }, (_, idx) => (base + idx) >>> 0),
+        }
+      },
+    }
+
+    const repo = new DuplicateRepository(db)
+    const service = new DuplicateDetectionService(repo, provider, undefined, {
+      fingerprintConcurrency: 2,
+    })
+    const result = await service.analyze()
+    assert.equal(result.fingerprintsCreated, 4)
+    assert.equal(result.detected, 2)
+    assert.equal(maxInFlight, 2, 'should execute up to configured fingerprintConcurrency tracks concurrently')
+  } finally {
+    db.close()
+  }
+})

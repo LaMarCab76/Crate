@@ -179,13 +179,18 @@ async function ensureMigrationPathAccess(
   })
 }
 
-export function registerLibraryMigrationsChannel(): void {
+export function ensureLibraryMigrationsProgressForwarding(): ReturnType<typeof getLibraryMigrationService> {
   const migrations = getLibraryMigrationService()
-  removeProgressListener?.()
-  removeProgressListener = migrations.onProgress(event => broadcast('library-migrations:progress', event))
+  if (!removeProgressListener) {
+    removeProgressListener = migrations.onProgress(event => broadcast('library-migrations:progress', event))
+  }
+  return migrations
+}
 
-  ipcMain.handle('library-migrations:list', () => migrations.list())
+export function registerLibraryMigrationsChannel(): void {
+  ipcMain.handle('library-migrations:list', () => ensureLibraryMigrationsProgressForwarding().list())
   ipcMain.handle('library-migrations:create', async (event, value: CreateLibraryMigrationRequest | unknown) => {
+    const migrations = ensureLibraryMigrationsProgressForwarding()
     const resolved = await request(value)
     const source = getRepos().folders.getById(resolved.sourceFolderId)
     if (!source) throw new Error('La biblioteca de origen ya no existe.')
@@ -201,6 +206,7 @@ export function registerLibraryMigrationsChannel(): void {
     return migrations.create(resolved)
   })
   ipcMain.handle('library-migrations:approve', async (event, value: unknown) => {
+    const migrations = ensureLibraryMigrationsProgressForwarding()
     const runId = assertNonEmptyString(value, 'migration run id')
     const run = migrations.list().find(item => item.runId === runId)
     if (!run) throw new Error('La migración ya no existe.')
@@ -211,9 +217,10 @@ export function registerLibraryMigrationsChannel(): void {
     return migrations.approve(runId)
   })
   ipcMain.handle('library-migrations:pause', (_event, value: unknown) => (
-    migrations.pause(assertNonEmptyString(value, 'migration run id'))
+    ensureLibraryMigrationsProgressForwarding().pause(assertNonEmptyString(value, 'migration run id'))
   ))
   ipcMain.handle('library-migrations:resume', async (event, value: unknown) => {
+    const migrations = ensureLibraryMigrationsProgressForwarding()
     const runId = assertNonEmptyString(value, 'migration run id')
     const run = migrations.list().find(item => item.runId === runId)
     if (!run) throw new Error('La migración ya no existe.')
@@ -224,9 +231,10 @@ export function registerLibraryMigrationsChannel(): void {
     return migrations.resume(runId)
   })
   ipcMain.handle('library-migrations:cancel', (_event, value: unknown) => (
-    migrations.cancel(assertNonEmptyString(value, 'migration run id'))
+    ensureLibraryMigrationsProgressForwarding().cancel(assertNonEmptyString(value, 'migration run id'))
   ))
   ipcMain.handle('library-migrations:retry-cleanup', async (event, value: unknown) => {
+    const migrations = ensureLibraryMigrationsProgressForwarding()
     const runId = assertNonEmptyString(value, 'migration run id')
     const run = migrations.list().find(item => item.runId === runId)
     if (!run) throw new Error('La migración ya no existe.')

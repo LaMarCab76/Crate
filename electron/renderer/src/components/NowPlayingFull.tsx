@@ -11,7 +11,7 @@ import { SpectrumVisualizer } from './SpectrumVisualizer'
 import { TrackLoadingOverlay } from './TrackLoadingOverlay'
 import { toggleTrackFavorite, useAlbumByUiId } from '@renderer/stores/libraryStore'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
-import { useQueueStore, useQueueUpNext } from '@renderer/stores/queueStore'
+import { useQueueStore } from '@renderer/stores/queueStore'
 import { useTweakStore } from '@renderer/stores/settingsStore'
 import { extractDominantColor, extractPalette } from '@renderer/utils/colorExtract'
 import { formatFeatured, splitArtist } from '@renderer/utils/format'
@@ -26,13 +26,7 @@ interface NowPlayingFullProps {
 export function NowPlayingFull({ onCollapse }: NowPlayingFullProps) {
   const track = usePlaybackStore(s => s.currentTrack)
   const status = usePlaybackStore(s => s.status)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
   const album = useAlbumByUiId(track?.albumId)
-  const upNext = useQueueUpNext()[0]
-  const upNextAlbum = useAlbumByUiId(upNext?.albumId)
-  const upNextToastStartSec = useTweakStore(s => s.tweak.upNextToastStartSec)
-  const upNextToastEndSec = useTweakStore(s => s.tweak.upNextToastEndSec)
   const fullPlayerVisualizer = useTweakStore(s => s.tweak.fullPlayerVisualizer)
   const setTweak = useTweakStore(s => s.setTweak)
   const trackActions = useTrackActions()
@@ -66,17 +60,7 @@ export function NowPlayingFull({ onCollapse }: NowPlayingFullProps) {
 
   const { primary: artistPrimary, featured: artistFeatured } = splitArtist(track.artist)
   const playing = status === 'playing'
-  const remainingSec = Math.max(0, durationSec - positionSec)
   const queueVisible = rightPanelMode === 'queue'
-  const showUpNext = !queueVisible && shouldShowUpNextToast({
-    hasTrack: track != null,
-    hasUpNext: upNext != null,
-    status: playing ? 'playing' : status,
-    durationSec,
-    remainingSec,
-    startSec: upNextToastStartSec,
-    endSec: upNextToastEndSec,
-  })
   const rootClasses = ['np-full', 'np-redesign'].join(' ')
   const artworkSource = album ?? {
     seed: track.dbId ?? 1,
@@ -144,6 +128,7 @@ export function NowPlayingFull({ onCollapse }: NowPlayingFullProps) {
   return (
     <div
       className={rootClasses}
+      data-playing={playing ? 'true' : 'false'}
       style={{
         '--np-tint': tint ?? 'transparent',
         '--np-pal-0': pal0,
@@ -211,17 +196,43 @@ export function NowPlayingFull({ onCollapse }: NowPlayingFullProps) {
         </div>
       </div>
 
-      {upNext && (
-        <div className={`np-up-next-toast${showUpNext ? ' show' : ''}`} aria-hidden={!showUpNext}>
-          <div className="art"><Artwork album={upNextAlbum} /></div>
-          <div className="info">
-            <div className="label">A continuación</div>
-            <div className="t">{upNext.t}</div>
-            <div className="a">{upNext.artist}</div>
-          </div>
-        </div>
-      )}
+      <NowPlayingUpNextToast enabled={!queueVisible} />
       {trackActions.elements}
+    </div>
+  )
+}
+
+function NowPlayingUpNextToast({ enabled }: { enabled: boolean }) {
+  const upNext = useQueueStore(s => s.tracks[s.currentIndex + 1] ?? null)
+  const upNextAlbum = useAlbumByUiId(upNext?.albumId)
+  const upNextToastStartSec = useTweakStore(s => s.tweak.upNextToastStartSec)
+  const upNextToastEndSec = useTweakStore(s => s.tweak.upNextToastEndSec)
+
+  const showUpNext = usePlaybackStore(s => {
+    if (!enabled || !upNext) return false
+    const remainingSec = Math.max(0, s.durationSec - s.positionSec)
+    return shouldShowUpNextToast({
+      enabled,
+      hasTrack: s.currentTrack != null,
+      hasUpNext: true,
+      status: s.status,
+      durationSec: s.durationSec,
+      remainingSec,
+      startSec: upNextToastStartSec,
+      endSec: upNextToastEndSec,
+    })
+  })
+
+  if (!upNext) return null
+
+  return (
+    <div className={`np-up-next-toast${showUpNext ? ' show' : ''}`} aria-hidden={!showUpNext}>
+      <div className="art"><Artwork album={upNextAlbum} /></div>
+      <div className="info">
+        <div className="label">A continuación</div>
+        <div className="t">{upNext.t}</div>
+        <div className="a">{upNext.artist}</div>
+      </div>
     </div>
   )
 }

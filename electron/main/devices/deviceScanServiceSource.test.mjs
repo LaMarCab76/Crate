@@ -185,3 +185,46 @@ test('DeviceSyncService records every device trash move in the batch log', () =>
   assert.match(move, /await rename\(source, destination\)\s+await trash\.record\(relPath, 'sync-delete'\)/)
   assert.match(move, /await rename\(sourceSidecar, destinationSidecar\)\s+await trash\.record\(/)
 })
+
+test('DeviceSyncService appends NDJSON journal events instead of full YAML rewrites per track', () => {
+  const actionsLoop = serviceSource.slice(
+    serviceSource.indexOf('private async executeSyncJournalActions('),
+    serviceSource.indexOf('private async optimizeArtworkForJournal('),
+  )
+  assert.ok(actionsLoop.includes('appendSyncJournalEvents('), 'action loop should append compact NDJSON events')
+  assert.ok(!actionsLoop.includes('writeYamlFile('), 'action loop must not rewrite the full YAML per track')
+
+  const artworkFn = serviceSource.slice(
+    serviceSource.indexOf('private async optimizeArtworkForJournal('),
+    serviceSource.indexOf('private async optimizeArtworkAtomically('),
+  )
+  assert.ok(artworkFn.includes('appendSyncJournalEvents('), 'artwork loop should append compact NDJSON events')
+  assert.ok(!artworkFn.includes('writeYamlFile('), 'artwork loop must not rewrite full YAML per track')
+  const artworkLoop = artworkFn.slice(artworkFn.lastIndexOf('for (const step of journal.artwork)'))
+  assert.ok(
+    !artworkLoop.includes('countProcessedArtworkSteps('),
+    'artwork loop should maintain an O(1) counter instead of rescanning journal.artwork',
+  )
+})
+
+test('DeviceSyncService streams cloud sources in chunks and caches device versions', () => {
+  const materialize = serviceSource.slice(
+    serviceSource.indexOf('private async withMaterializedCloudSource'),
+    serviceSource.indexOf('private sourceArtworkNeedsLimit'),
+  )
+  assert.ok(materialize.includes('client.downloadChunks('), 'cloud sync should stream via downloadChunks')
+  assert.ok(!materialize.includes('fetchFullIntoBuffer'), 'cloud sync must not buffer whole audio files in RAM')
+
+  const candidateRoots = serviceSource.slice(
+    serviceSource.indexOf('private async candidateRoots('),
+    serviceSource.indexOf('private hostJournalDir('),
+  )
+  assert.ok(!candidateRoots.includes('existsSync('), 'candidateRoots should avoid synchronous existsSync calls')
+  assert.ok(candidateRoots.includes('Promise.all('), 'Windows drive probing should run async in parallel')
+
+  const versionsFn = serviceSource.slice(
+    serviceSource.indexOf('private async deviceVersionsAsync('),
+    serviceSource.indexOf('private async detectMachineStateVersion('),
+  )
+  assert.ok(versionsFn.includes('this.deviceVersionsCache.get('), 'deviceVersionsAsync should reuse cached versions')
+})

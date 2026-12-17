@@ -27,6 +27,7 @@ import { assertId, assertNonEmptyString, sanitizeIds } from './validation'
 import type { DbTrack } from '@shared/types/db'
 import type {
   AddFolderResult,
+  LibraryChangedEvent,
   ListTracksOpts,
   PickFolderResult,
   RemoveFolderOptions,
@@ -37,6 +38,50 @@ import type {
   TrackMetadataUpdatePayload,
   TrashTracksResult,
 } from '@shared/types/ipc-contract'
+
+const TRACK_LIST_ORDER_VALUES = new Set<NonNullable<ListTracksOpts['orderBy']>>([
+  'date_added_desc',
+  'date_added_asc',
+  'title',
+  'artist',
+  'play_count_desc',
+])
+
+function sanitizeListTracksOpts(raw: ListTracksOpts | null | undefined): {
+  limit?: number
+  offset?: number
+  orderBy?: ListTracksOpts['orderBy']
+  afterDateAdded?: string
+  afterId?: number
+} {
+  if (!raw || typeof raw !== 'object') return {}
+  const limit = Number.isInteger(raw.limit) && (raw.limit as number) > 0 ? (raw.limit as number) : undefined
+  const offset = Number.isInteger(raw.offset) && (raw.offset as number) >= 0 ? (raw.offset as number) : undefined
+  const orderBy =
+    typeof raw.orderBy === 'string' && TRACK_LIST_ORDER_VALUES.has(raw.orderBy as NonNullable<ListTracksOpts['orderBy']>)
+      ? (raw.orderBy as NonNullable<ListTracksOpts['orderBy']>)
+      : undefined
+  const afterDateAdded =
+    typeof raw.afterDateAdded === 'string' && raw.afterDateAdded.length > 0
+      ? raw.afterDateAdded
+      : undefined
+  const afterId =
+    afterDateAdded !== undefined && Number.isInteger(raw.afterId) && (raw.afterId as number) > 0
+      ? (raw.afterId as number)
+      : undefined
+
+  return {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+    ...(orderBy !== undefined ? { orderBy } : {}),
+    ...(afterDateAdded !== undefined ? { afterDateAdded } : {}),
+    ...(afterId !== undefined ? { afterId } : {}),
+  }
+}
+
+function broadcastLibraryChanged(event: LibraryChangedEvent): void {
+  broadcast('library:changed', event)
+}
 
 const MBID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -152,7 +197,9 @@ export function registerLibraryChannel(): void {
   const metadataCompletion = getMetadataCompletionService()
   const albumMove = getTrackAlbumMoveService()
 
-  ipcMain.handle('library:tracks', (_, opts: ListTracksOpts = {}) => repos.tracks.getAll(opts))
+  ipcMain.handle('library:tracks', (_, opts?: ListTracksOpts) =>
+    repos.tracks.getAll(sanitizeListTracksOpts(opts)),
+  )
   ipcMain.handle('library:track:byId', (_, id: number) => repos.tracks.getById(id) ?? null)
   ipcMain.handle('library:track:count', () => repos.tracks.count())
 
@@ -304,26 +351,59 @@ export function registerLibraryChannel(): void {
   ipcMain.handle('queue:load', () => repos.queue.load())
 
   // Track plays. Threshold (30s) is decided by the renderer — main just
-  // increments and notifies subscribers so the UI refreshes.
+  // increments and emits a delta so the UI patches the track without reloading.
   ipcMain.handle('track:countPlay', (_, trackId: number) => {
-    repos.tracks.updatePlays(trackId)
-    getLibraryBackup().scheduleWriteForTrack(trackId)
-    getCloudManifestService().scheduleWriteForTrack(trackId)
-    broadcast('library:changed', { reason: 'play-count' })
+    const id = assertId(trackId, 'trackId')
+    repos.tracks.updatePlays(id)
+    getLibraryBackup().scheduleWriteForTrack(id)
+    getCloudManifestService().scheduleWriteForTrack(id)
+    const updated = repos.tracks.getById(id)
+    if (updated) {
+      broadcastLibraryChanged({
+        reason: 'track:play',
+        trackId: id,
+        playCount: updated.play_count,
+        lastPlayedDate: updated.last_played_date ?? null,
+      })
+    } else {
+      broadcastLibraryChanged({ reason: 'play-count' })
+    }
   })
 
   ipcMain.handle('track:setFavorite', (_, payload: { id: number; favorite: boolean }) => {
-    repos.tracks.setFavorite(payload.id, payload.favorite)
-    getLibraryBackup().scheduleWriteForTrack(payload.id)
-    getCloudManifestService().scheduleWriteForTrack(payload.id)
-    broadcast('library:changed', { reason: 'track-favorite' })
+    const trackId = assertId(payload?.id, 'id')
+    const favorite = Boolean(payload?.favorite)
+    repos.tracks.setFavorite(trackId, favorite)
+    getLibraryBackup().scheduleWriteForTrack(trackId)
+    getCloudManifestService().scheduleWriteForTrack(trackId)
+    const updated = repos.tracks.getById(trackId)
+    if (updated) {
+      broadcastLibraryChanged({
+        reason: 'track:favorite',
+        trackId,
+        isFavorite: updated.is_favorite === 1,
+      })
+    } else {
+      broadcastLibraryChanged({ reason: 'track-favorite' })
+    }
   })
 
   ipcMain.handle('album:setFavorite', (_, payload: { id: number; favorite: boolean }) => {
-    repos.albums.setFavorite(payload.id, payload.favorite)
-    getLibraryBackup().scheduleWriteForAlbum(payload.id)
-    getCloudManifestService().scheduleWriteForAlbum(payload.id)
-    broadcast('library:changed', { reason: 'album-favorite' })
+    const albumId = assertId(payload?.id, 'id')
+    const favorite = Boolean(payload?.favorite)
+    repos.albums.setFavorite(albumId, favorite)
+    getLibraryBackup().scheduleWriteForAlbum(albumId)
+    getCloudManifestService().scheduleWriteForAlbum(albumId)
+    const updated = repos.albums.getById(albumId)
+    if (updated) {
+      broadcastLibraryChanged({
+        reason: 'album:favorite',
+        albumId,
+        isFavorite: updated.is_favorite === 1,
+      })
+    } else {
+      broadcastLibraryChanged({ reason: 'album-favorite' })
+    }
   })
 
   ipcMain.handle('track:updateMetadata', async (event, payload: { trackId: number; metadata: TrackMetadataUpdatePayload }) => {
@@ -465,10 +545,21 @@ export function registerLibraryChannel(): void {
   })
 
   ipcMain.handle('artist:setFavorite', (_, payload: { id: number; favorite: boolean }) => {
-    repos.artists.setFavorite(payload.id, payload.favorite)
-    getLibraryBackup().scheduleWriteForArtist(payload.id)
-    getCloudManifestService().scheduleWriteForArtist(payload.id)
-    broadcast('library:changed', { reason: 'artist-favorite' })
+    const artistId = assertId(payload?.id, 'id')
+    const favorite = Boolean(payload?.favorite)
+    repos.artists.setFavorite(artistId, favorite)
+    getLibraryBackup().scheduleWriteForArtist(artistId)
+    getCloudManifestService().scheduleWriteForArtist(artistId)
+    const updated = repos.artists.getById(artistId)
+    if (updated) {
+      broadcastLibraryChanged({
+        reason: 'artist:favorite',
+        artistId,
+        isFavorite: updated.is_favorite === 1,
+      })
+    } else {
+      broadcastLibraryChanged({ reason: 'artist-favorite' })
+    }
   })
 
   ipcMain.handle('artist:setArtworkFromAlbum', (_, payload: { artistId: number; albumId: number }) => {

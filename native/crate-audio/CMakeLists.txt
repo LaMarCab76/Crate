@@ -43,7 +43,7 @@ if(APPLE)
 endif()
 set_target_properties(crate_audio_objects PROPERTIES C_VISIBILITY_PRESET hidden)
 if(NOT MSVC)
-  target_compile_options(crate_audio_objects PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+  target_compile_options(crate_audio_objects PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-math-errno)
   # miniaudio is third-party code; keep its warnings out of our build log.
   set_source_files_properties(src/ca_miniaudio.c PROPERTIES COMPILE_OPTIONS "-w")
 endif()

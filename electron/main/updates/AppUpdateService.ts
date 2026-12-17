@@ -1,10 +1,10 @@
 import { app, BrowserWindow, dialog, type MessageBoxOptions } from 'electron'
 import { spawnSync } from 'node:child_process'
-import electronUpdater, {
-  type AppUpdater,
-  type ProgressInfo,
-  type UpdateDownloadedEvent,
-  type UpdateInfo,
+import type {
+  AppUpdater,
+  ProgressInfo,
+  UpdateDownloadedEvent,
+  UpdateInfo,
 } from 'electron-updater'
 import type { AppUpdateState } from '@shared/types/ipc-contract'
 import { broadcast } from '../ipc/events'
@@ -14,16 +14,36 @@ type CheckSource = 'auto' | 'manual'
 
 const AUTO_CHECK_DELAY_MS = 7000
 
+let autoUpdaterPromise: Promise<AppUpdater> | null = null
+
+function loadAutoUpdater(): Promise<AppUpdater> {
+  if (!autoUpdaterPromise) {
+    autoUpdaterPromise = import('electron-updater')
+      .then(mod => {
+        const resolved = (mod.default ?? mod) as { autoUpdater?: AppUpdater }
+        if (!resolved?.autoUpdater) {
+          throw new Error('electron-updater did not export autoUpdater.')
+        }
+        return resolved.autoUpdater
+      })
+      .catch(err => {
+        autoUpdaterPromise = null
+        throw err
+      })
+  }
+  return autoUpdaterPromise
+}
+
 class AppUpdateService {
-  private readonly updater: AppUpdater
+  private updater: AppUpdater | null = null
   private state: AppUpdateState
   private configured = false
+  private autoCheckTimer: NodeJS.Timeout | null = null
   private activeCheckSource: CheckSource = 'manual'
   private showingAvailablePrompt = false
   private showingDownloadedPrompt = false
 
-  constructor(updater: AppUpdater, currentVersion: string, supported: boolean, unsupportedReason?: string) {
-    this.updater = updater
+  constructor(currentVersion: string, supported: boolean, unsupportedReason?: string) {
     this.state = createInitialUpdateState(
       currentVersion,
       supported,
@@ -36,20 +56,26 @@ class AppUpdateService {
   }
 
   startAutoCheck(): void {
-    if (!this.state.canCheck) return
-    this.configure()
-    setTimeout(() => {
+    if (!this.state.canCheck || this.autoCheckTimer) return
+    this.autoCheckTimer = setTimeout(() => {
+      this.autoCheckTimer = null
       void this.checkForUpdates('auto')
     }, AUTO_CHECK_DELAY_MS)
   }
 
+  stopAutoCheck(): void {
+    if (!this.autoCheckTimer) return
+    clearTimeout(this.autoCheckTimer)
+    this.autoCheckTimer = null
+  }
+
   async checkForUpdates(source: CheckSource = 'manual'): Promise<AppUpdateState> {
     if (!this.state.canCheck) return this.state
-    this.configure()
     this.activeCheckSource = source
     this.setState(reduceUpdateState(this.state, { type: 'checking', now: Date.now() }))
     try {
-      await this.updater.checkForUpdates()
+      const updater = await this.ensureConfigured()
+      await updater.checkForUpdates()
     } catch (err) {
       this.setState(reduceUpdateState(this.state, { type: 'error', error: err, now: Date.now() }))
     }
@@ -58,13 +84,13 @@ class AppUpdateService {
 
   async downloadUpdate(): Promise<AppUpdateState> {
     if (!this.state.canDownload) return this.state
-    this.configure()
     this.setState(reduceUpdateState(this.state, {
       type: 'downloading',
       progress: { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 },
     }))
     try {
-      await this.updater.downloadUpdate()
+      const updater = await this.ensureConfigured()
+      await updater.downloadUpdate()
     } catch (err) {
       this.setState(reduceUpdateState(this.state, { type: 'error', error: err, now: Date.now() }))
     }
@@ -72,43 +98,46 @@ class AppUpdateService {
   }
 
   installDownloadedUpdate(): void {
-    if (!this.state.canInstall) return
+    if (!this.state.canInstall || !this.updater) return
     this.updater.quitAndInstall(false, true)
   }
 
-  private configure(): void {
-    if (this.configured || this.state.status === 'unsupported') return
+  private async ensureConfigured(): Promise<AppUpdater> {
+    const updater = this.updater ?? await loadAutoUpdater()
+    this.updater = updater
+    if (this.configured || this.state.status === 'unsupported') return updater
     this.configured = true
 
-    this.updater.logger = {
+    updater.logger = {
       info: message => console.log('[updates]', message),
       warn: message => console.warn('[updates]', message),
       error: message => console.error('[updates]', message),
     }
-    this.updater.autoDownload = false
-    this.updater.autoInstallOnAppQuit = true
-    this.updater.allowPrerelease = false
+    updater.autoDownload = false
+    updater.autoInstallOnAppQuit = true
+    updater.allowPrerelease = false
 
-    this.updater.on('checking-for-update', () => {
+    updater.on('checking-for-update', () => {
       this.setState(reduceUpdateState(this.state, { type: 'checking', now: Date.now() }))
     })
-    this.updater.on('update-available', info => {
+    updater.on('update-available', info => {
       this.setState(reduceUpdateState(this.state, { type: 'available', info: toUpdateInfoLike(info), now: Date.now() }))
       if (this.activeCheckSource === 'auto') void this.promptToDownload(info)
     })
-    this.updater.on('update-not-available', info => {
+    updater.on('update-not-available', info => {
       this.setState(reduceUpdateState(this.state, { type: 'not-available', info: toUpdateInfoLike(info), now: Date.now() }))
     })
-    this.updater.on('download-progress', progress => {
+    updater.on('download-progress', progress => {
       this.setState(reduceUpdateState(this.state, { type: 'downloading', progress: toProgress(progress) }))
     })
-    this.updater.on('update-downloaded', info => {
+    updater.on('update-downloaded', info => {
       this.setState(reduceUpdateState(this.state, { type: 'downloaded', info: toUpdateInfoLike(info), now: Date.now() }))
       void this.promptToInstall(info)
     })
-    this.updater.on('error', error => {
+    updater.on('error', error => {
       this.setState(reduceUpdateState(this.state, { type: 'error', error, now: Date.now() }))
     })
+    return updater
   }
 
   private setState(next: AppUpdateState): void {
@@ -212,15 +241,14 @@ function hasTrustedMacSignature(): boolean {
 
 export function getAppUpdateService(): AppUpdateService {
   if (!instance) {
-    const { autoUpdater } = electronUpdater
-    const signed = hasTrustedMacSignature()
+    const signed = app.isPackaged ? hasTrustedMacSignature() : false
     const supported = app.isPackaged && signed
     const unsupportedReason = !app.isPackaged
       ? 'Las actualizaciones desde GitHub Releases se activan en la app empaquetada.'
       : !signed
         ? 'La instalación automática está deshabilitada: este build de macOS no está firmado ni notarizado.'
         : undefined
-    instance = new AppUpdateService(autoUpdater, app.getVersion(), supported, unsupportedReason)
+    instance = new AppUpdateService(app.getVersion(), supported, unsupportedReason)
   }
   return instance
 }

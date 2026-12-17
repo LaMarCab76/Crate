@@ -1,16 +1,28 @@
 import { app, safeStorage, shell } from 'electron'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import {
-  InteractionRequiredAuthError,
-  LogLevel,
+import type {
+  AccountInfo,
+  Configuration,
+  ICachePlugin,
   PublicClientApplication,
-  type AccountInfo,
-  type Configuration,
-  type ICachePlugin,
-  type TokenCacheContext,
+  TokenCacheContext,
 } from '@azure/msal-node'
 import { getOneDriveCredentialStore } from './OneDriveCredentialStore'
+
+type MsalNodeModule = typeof import('@azure/msal-node')
+
+let msalModulePromise: Promise<MsalNodeModule> | null = null
+
+function loadMsalNode(): Promise<MsalNodeModule> {
+  if (!msalModulePromise) {
+    msalModulePromise = import('@azure/msal-node').catch(error => {
+      msalModulePromise = null
+      throw error
+    })
+  }
+  return msalModulePromise
+}
 
 const PERSONAL_AUTHORITY = 'https://login.microsoftonline.com/consumers'
 const GRAPH_SCOPES = ['Files.ReadWrite', 'User.Read']
@@ -75,7 +87,8 @@ export class OneDriveAuth {
     if (!safeStorage.isEncryptionAvailable()) {
       throw new CloudAuthError('unavailable', 'Secure storage is unavailable on this system.')
     }
-    const result = await this.getApplication().acquireTokenInteractive({
+    const application = await this.getApplication()
+    const result = await application.acquireTokenInteractive({
       scopes: GRAPH_SCOPES,
       openBrowser: async url => shell.openExternal(url),
       successTemplate:
@@ -97,7 +110,7 @@ export class OneDriveAuth {
   async getAccount(): Promise<AccountInfo | null> {
     let application: PublicClientApplication
     try {
-      application = this.getApplication()
+      application = await this.getApplication()
     } catch (error) {
       if (error instanceof CloudAuthError && error.code === 'not-configured') return null
       throw error
@@ -116,7 +129,7 @@ export class OneDriveAuth {
   }
 
   async getAccessToken(forceRefresh = false): Promise<string> {
-    const application = this.getApplication()
+    const application = await this.getApplication()
     const account = await this.getAccount()
     if (!account) throw new CloudAuthError('not-connected', 'OneDrive is not connected.')
     try {
@@ -127,6 +140,7 @@ export class OneDriveAuth {
       })
       return result.accessToken
     } catch (error) {
+      const { InteractionRequiredAuthError } = await loadMsalNode()
       if (error instanceof InteractionRequiredAuthError) {
         throw new CloudAuthError(
           'interaction-required',
@@ -140,7 +154,7 @@ export class OneDriveAuth {
   async disconnect(): Promise<void> {
     try {
       const account = await this.getAccount()
-      if (account) await this.getApplication().getTokenCache().removeAccount(account)
+      if (account) await (await this.getApplication()).getTokenCache().removeAccount(account)
     } catch (error) {
       console.warn('[cloud] failed to remove cached account:', (error as Error).message)
     } finally {
@@ -148,7 +162,7 @@ export class OneDriveAuth {
     }
   }
 
-  private getApplication(): PublicClientApplication {
+  private async getApplication(): Promise<PublicClientApplication> {
     const clientId = getOneDriveCredentialStore().getClientId()
     if (!clientId) {
       throw new CloudAuthError(
@@ -156,6 +170,9 @@ export class OneDriveAuth {
         'Configure the Application (client) ID of a Microsoft public-client app.',
       )
     }
+    if (this.application && this.applicationClientId === clientId) return this.application
+
+    const { LogLevel, PublicClientApplication } = await loadMsalNode()
     if (this.application && this.applicationClientId === clientId) return this.application
 
     const configuration: Configuration = {

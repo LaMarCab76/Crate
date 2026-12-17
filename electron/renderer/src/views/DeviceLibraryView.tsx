@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { Icon, type IconName } from '@renderer/components/Icon'
 import { LoadingState } from '@renderer/components/LoadingState'
 import { useDeviceLibrary, useDeviceStore, useRockboxThemeLibrary } from '@renderer/stores/deviceStore'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
 import { fmtFileSize, fmtTime } from '@renderer/utils/format'
+import { useVirtualRows } from '@renderer/utils/useVirtualRows'
 import type {
   DeviceAlbumSummary,
   DeviceArtistSummary,
@@ -20,6 +21,7 @@ export type DeviceLibrarySection = 'library' | 'playlists' | 'rockboxThemes'
 export type DeviceLibraryView = 'albums' | 'artists' | 'tracks'
 
 const DEVICE_LIB_VIEW_STORAGE_KEY = 'crate.device.libraryView.v1'
+const VIRTUALIZE_DEVICE_ROWS_THRESHOLD = 40
 
 const DEVICE_LIB_VIEWS: Array<{ value: DeviceLibraryView; label: string; icon: IconName }> = [
   { value: 'albums', label: 'Álbumes', icon: 'album' },
@@ -47,11 +49,45 @@ function persistDeviceLibView(view: DeviceLibraryView): void {
   }
 }
 
-function TrackRows({ tracks }: { tracks: DeviceTrack[] }) {
+function useDeviceVirtualList(count: number, defaultRowHeight: number, rowSelector: string) {
+  const shouldVirtualize = count > VIRTUALIZE_DEVICE_ROWS_THRESHOLD
+  const [measuredRowH, setMeasuredRowH] = useState(0)
+  const rowHeight = measuredRowH || defaultRowHeight
+  const { setBody: setVirtualBody, window: vwin } = useVirtualRows(count, rowHeight, 12, shouldVirtualize)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+
+  const setBody = useCallback((el: HTMLDivElement | null) => {
+    containerRef.current = el
+    setVirtualBody(el)
+  }, [setVirtualBody])
+
+  const hasRows = count > 0
+  useEffect(() => {
+    if (!shouldVirtualize || !hasRows) return
+    const measure = () => {
+      const container = containerRef.current
+      if (!container) return
+      const firstRow = container.querySelector<HTMLElement>(rowSelector)
+      if (!firstRow) return
+      const h = firstRow.offsetHeight
+      if (h > 0) setMeasuredRowH(prev => (prev === h ? prev : h))
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [shouldVirtualize, hasRows, rowSelector])
+
+  return { setBody, vwin, shouldVirtualize }
+}
+
+const TrackRows = memo(function TrackRows({ tracks }: { tracks: DeviceTrack[] }) {
+  const { setBody, vwin, shouldVirtualize } = useDeviceVirtualList(tracks.length, 34, '.device-track-row')
   if (tracks.length === 0) return <div className="device-empty">No hay temas escaneados.</div>
+  const visible = shouldVirtualize ? tracks.slice(vwin.start, vwin.end) : tracks
   return (
-    <div className="device-track-table">
-      {tracks.slice(0, 500).map(track => (
+    <div className="device-track-table" ref={setBody}>
+      {vwin.padTop > 0 && <div aria-hidden="true" style={{ height: vwin.padTop }} />}
+      {visible.map(track => (
         <div className="device-track-row" key={track.key}>
           <span className="device-track-title">{track.title}</span>
           <span>{track.artist || 'Unknown Artist'}</span>
@@ -60,18 +96,19 @@ function TrackRows({ tracks }: { tracks: DeviceTrack[] }) {
           <span className="mono">{fmtFileSize(track.fileSize)}</span>
         </div>
       ))}
-      {tracks.length > 500 && (
-        <div className="device-empty compact">{tracks.length - 500} temas más ocultos</div>
-      )}
+      {vwin.padBottom > 0 && <div aria-hidden="true" style={{ height: vwin.padBottom }} />}
     </div>
   )
-}
+})
 
-function AlbumRows({ albums }: { albums: DeviceAlbumSummary[] }) {
+const AlbumRows = memo(function AlbumRows({ albums }: { albums: DeviceAlbumSummary[] }) {
+  const { setBody, vwin, shouldVirtualize } = useDeviceVirtualList(albums.length, 48, '.device-entity-row')
   if (albums.length === 0) return <div className="device-empty">No hay álbumes en el dispositivo.</div>
+  const visible = shouldVirtualize ? albums.slice(vwin.start, vwin.end) : albums
   return (
-    <div className="device-entity-table">
-      {albums.map(album => (
+    <div className="device-entity-table" ref={setBody}>
+      {vwin.padTop > 0 && <div aria-hidden="true" style={{ height: vwin.padTop }} />}
+      {visible.map(album => (
         <div className="device-entity-row" key={album.id}>
           <Icon name="album" size={16} />
           <span className="device-entity-main">
@@ -83,15 +120,19 @@ function AlbumRows({ albums }: { albums: DeviceAlbumSummary[] }) {
           <span className="mono">{fmtFileSize(album.fileSize)}</span>
         </div>
       ))}
+      {vwin.padBottom > 0 && <div aria-hidden="true" style={{ height: vwin.padBottom }} />}
     </div>
   )
-}
+})
 
-function ArtistRows({ artists }: { artists: DeviceArtistSummary[] }) {
+const ArtistRows = memo(function ArtistRows({ artists }: { artists: DeviceArtistSummary[] }) {
+  const { setBody, vwin, shouldVirtualize } = useDeviceVirtualList(artists.length, 48, '.device-entity-row')
   if (artists.length === 0) return <div className="device-empty">No hay artistas en el dispositivo.</div>
+  const visible = shouldVirtualize ? artists.slice(vwin.start, vwin.end) : artists
   return (
-    <div className="device-entity-table">
-      {artists.map(artist => (
+    <div className="device-entity-table" ref={setBody}>
+      {vwin.padTop > 0 && <div aria-hidden="true" style={{ height: vwin.padTop }} />}
+      {visible.map(artist => (
         <div className="device-entity-row" key={artist.id}>
           <Icon name="artist" size={16} />
           <span className="device-entity-main">
@@ -103,15 +144,19 @@ function ArtistRows({ artists }: { artists: DeviceArtistSummary[] }) {
           <span className="mono">{fmtFileSize(artist.fileSize)}</span>
         </div>
       ))}
+      {vwin.padBottom > 0 && <div aria-hidden="true" style={{ height: vwin.padBottom }} />}
     </div>
   )
-}
+})
 
-function PlaylistRows({ playlists }: { playlists: DevicePlaylistSummary[] }) {
+const PlaylistRows = memo(function PlaylistRows({ playlists }: { playlists: DevicePlaylistSummary[] }) {
+  const { setBody, vwin, shouldVirtualize } = useDeviceVirtualList(playlists.length, 48, '.device-entity-row')
   if (playlists.length === 0) return <div className="device-empty">No hay playlists M3U en el dispositivo.</div>
+  const visible = shouldVirtualize ? playlists.slice(vwin.start, vwin.end) : playlists
   return (
-    <div className="device-entity-table">
-      {playlists.map(playlist => (
+    <div className="device-entity-table" ref={setBody}>
+      {vwin.padTop > 0 && <div aria-hidden="true" style={{ height: vwin.padTop }} />}
+      {visible.map(playlist => (
         <div className="device-entity-row" key={playlist.id}>
           <Icon name="queue" size={16} />
           <span className="device-entity-main">
@@ -122,9 +167,10 @@ function PlaylistRows({ playlists }: { playlists: DevicePlaylistSummary[] }) {
           <span>{playlist.missingCount > 0 ? `${playlist.missingCount} faltantes` : 'OK'}</span>
         </div>
       ))}
+      {vwin.padBottom > 0 && <div aria-hidden="true" style={{ height: vwin.padBottom }} />}
     </div>
   )
-}
+})
 
 function rockboxThemeScanText(scan: RockboxThemeScanDiagnostic, themeCount: number): string {
   if (scan.status === 'no-rockbox') return 'Sin instalación Rockbox detectada'
@@ -259,7 +305,7 @@ function rockboxAssetUrl(deviceId: string, path: string): string {
 }
 
 function artworkAssetUrl(filename: string): string {
-  return `crate://artwork/${encodeURIComponent(filename)}`
+  return `crate://artwork/${encodeURIComponent(filename)}?w=256`
 }
 
 function svgId(themeId: string, layerId: string): string {
@@ -275,21 +321,60 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value))
 }
 
+// Playback subscriptions live strictly inside this preview component so
+// browsing device library/albums/artists/playlists never re-renders on
+// playback position ticks.
 function RockboxThemeMiniPreview({
   deviceId,
   theme,
-  values,
-  progress,
-  volume,
-  artworkPath,
 }: {
   deviceId: string
   theme: RockboxThemeSummary
-  values: Record<string, string>
-  progress: number
-  volume: number
-  artworkPath: string | null
 }) {
+  const currentTrack = usePlaybackStore(s => s.currentTrack)
+  const positionSec = usePlaybackStore(s => s.positionSec)
+  const durationSec = usePlaybackStore(s => s.durationSec)
+  const volume = usePlaybackStore(s => s.volume)
+
+  const values = useMemo(() => {
+    const duration = durationSec || currentTrack?.d || 218
+    const elapsed = Math.min(Math.max(0, positionSec || 0), duration)
+    const remaining = Math.max(0, duration - elapsed)
+    const now = new Date()
+    const clock = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const title = currentTrack?.t || 'Positions'
+    const artist = currentTrack?.artist || 'Ariana Grande'
+    const album = currentTrack?.albumTitle || 'Positions (Deluxe)'
+    const filename = currentTrack?.filename || `${title}.flac`
+    const codec = currentTrack?.fmt || currentTrack?.codec || 'FLAC'
+    const bitrate = currentTrack?.bitrate ? `${Math.round(currentTrack.bitrate / 1000)}k` : '940'
+    const sampleRateKhz = currentTrack?.sampleRate ? `${Math.round(currentTrack.sampleRate / 1000)}` : '44'
+    return {
+      title,
+      artist,
+      album,
+      year: currentTrack?.year ? String(currentTrack.year) : '2026',
+      filename,
+      elapsed: fmtTime(elapsed),
+      duration: fmtTime(duration),
+      remaining: fmtTime(remaining),
+      playlistPosition: '114',
+      playlistTotal: '2399',
+      bitrate,
+      codec,
+      sampleRateKhz,
+      volumeDb: '-12 dB',
+      clock,
+      nextTitle: 'test drive',
+      nextArtist: 'Ariana Grande',
+      nextAlbum: 'Positions (Deluxe)',
+      nextFilename: '16 - test drive.flac',
+    }
+  }, [currentTrack, durationSec, positionSec])
+
+  const progress = durationSec > 0 ? clamp01(positionSec / durationSec) : 0.48
+  const previewVolume = clamp01(volume)
+  const artworkPath = currentTrack?.artworkPath ?? null
   const preview = theme.preview
   const gradientId = svgId(theme.id, 'album-gradient')
   return (
@@ -348,7 +433,7 @@ function RockboxThemeMiniPreview({
                 </g>
               )
             case 'bar': {
-              const value = layer.kind === 'progress' ? progress : layer.kind === 'volume' ? volume : layer.value
+              const value = layer.kind === 'progress' ? progress : layer.kind === 'volume' ? previewVolume : layer.value
               return (
                 <g key={layer.id}>
                   <rect x={layer.x} y={layer.y} width={layer.width} height={layer.height} fill={`#${layer.trackColor}`} rx={Math.min(2, layer.height / 2)} />
@@ -392,19 +477,11 @@ function RockboxThemeMiniPreview({
 function RockboxThemeCard({
   deviceId,
   theme,
-  values,
-  progress,
-  volume,
-  artworkPath,
   onDelete,
   loading,
 }: {
   deviceId: string
   theme: RockboxThemeSummary
-  values: Record<string, string>
-  progress: number
-  volume: number
-  artworkPath: string | null
   onDelete: (theme: RockboxThemeSummary) => void
   loading: boolean
 }) {
@@ -414,10 +491,6 @@ function RockboxThemeCard({
       <RockboxThemeMiniPreview
         deviceId={deviceId}
         theme={theme}
-        values={values}
-        progress={progress}
-        volume={volume}
-        artworkPath={artworkPath}
       />
       <div className="device-theme-card-main">
         <div className="device-theme-card-head">
@@ -509,6 +582,8 @@ function RockboxThemeEmptyState({
   )
 }
 
+const MemoRockboxThemeCard = memo(RockboxThemeCard)
+
 export function DeviceLibraryView({
   deviceId,
   section,
@@ -527,10 +602,6 @@ export function DeviceLibraryView({
   const themeInstallResult = useDeviceStore(s => s.themeInstallResult)
   const library = useDeviceLibrary(deviceId)
   const rockboxThemeLibrary = useRockboxThemeLibrary(deviceId)
-  const currentTrack = usePlaybackStore(s => s.currentTrack)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
-  const volume = usePlaybackStore(s => s.volume)
   const [dragOver, setDragOver] = useState(false)
   const [libView, setLibView] = useState<DeviceLibraryView>(() => loadDeviceLibView())
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -590,7 +661,7 @@ export function DeviceLibraryView({
     }
   }
 
-  const removeTheme = async (theme: RockboxThemeSummary) => {
+  const removeTheme = useCallback(async (theme: RockboxThemeSummary) => {
     const confirmed = window.confirm(`Eliminar "${theme.name}" de Rockbox? Se borra el .cfg y skins asociados, no fuentes compartidas.`)
     if (!confirmed) return
     try {
@@ -598,46 +669,11 @@ export function DeviceLibraryView({
     } catch {
       /* store surfaces the error */
     }
-  }
+  }, [deleteRockboxTheme, deviceId])
 
-  const previewValues = useMemo(() => {
-    const duration = durationSec || currentTrack?.d || 218
-    const elapsed = Math.min(Math.max(0, positionSec || 0), duration)
-    const remaining = Math.max(0, duration - elapsed)
-    const now = new Date()
-    const clock = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    const title = currentTrack?.t || 'Positions'
-    const artist = currentTrack?.artist || 'Ariana Grande'
-    const album = currentTrack?.albumTitle || 'Positions (Deluxe)'
-    const filename = currentTrack?.filename || `${title}.flac`
-    const codec = currentTrack?.fmt || currentTrack?.codec || 'FLAC'
-    const bitrate = currentTrack?.bitrate ? `${Math.round(currentTrack.bitrate / 1000)}k` : '940'
-    const sampleRateKhz = currentTrack?.sampleRate ? `${Math.round(currentTrack.sampleRate / 1000)}` : '44'
-    return {
-      title,
-      artist,
-      album,
-      year: currentTrack?.year ? String(currentTrack.year) : '2026',
-      filename,
-      elapsed: fmtTime(elapsed),
-      duration: fmtTime(duration),
-      remaining: fmtTime(remaining),
-      playlistPosition: '114',
-      playlistTotal: '2399',
-      bitrate,
-      codec,
-      sampleRateKhz,
-      volumeDb: '-12 dB',
-      clock,
-      nextTitle: 'test drive',
-      nextArtist: 'Ariana Grande',
-      nextAlbum: 'Positions (Deluxe)',
-      nextFilename: '16 - test drive.flac',
-    }
-  }, [currentTrack, durationSec, positionSec])
-
-  const previewProgress = durationSec > 0 ? clamp01(positionSec / durationSec) : 0.48
-  const previewVolume = clamp01(volume)
+  const handleDeleteTheme = useCallback((theme: RockboxThemeSummary) => {
+    void removeTheme(theme)
+  }, [removeTheme])
 
   function renderSection() {
     if (isRockboxSection) {
@@ -678,15 +714,11 @@ export function DeviceLibraryView({
           ) : (
             <div className="device-theme-grid">
               {rockboxThemeLibrary.themes.map(theme => (
-                <RockboxThemeCard
+                <MemoRockboxThemeCard
                   key={theme.id}
                   deviceId={deviceId}
                   theme={theme}
-                  values={previewValues}
-                  progress={previewProgress}
-                  volume={previewVolume}
-                  artworkPath={currentTrack?.artworkPath ?? null}
-                  onDelete={theme => { void removeTheme(theme) }}
+                  onDelete={handleDeleteTheme}
                   loading={loading}
                 />
               ))}

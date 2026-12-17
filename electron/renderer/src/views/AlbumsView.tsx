@@ -1,15 +1,16 @@
-import { type MouseEvent, useMemo, useState } from 'react'
+import { memo, type MouseEvent, useCallback, useDeferredValue, useMemo, useRef } from 'react'
 import type { AlbumsSortBy } from '@renderer/utils/listSort'
-import type { Album } from '@shared/types/library'
+import type { Album, Track } from '@shared/types/library'
 import { Artwork } from '@renderer/components/Artwork'
 import { Icon } from '@renderer/components/Icon'
 import { ListPrefsDivider, ListPrefsMenu, ListPrefsOptions, SortDirectionButton } from '@renderer/components/ListPrefsMenu'
 import { useVisibleAlbums } from '@renderer/stores/libraryStore'
-import { useListPrefs } from '@renderer/stores/settingsStore'
+import { useListPrefs, useTweakStore } from '@renderer/stores/settingsStore'
 import { createListPrefsDefaults, albumMatchesQuery, sortAlbums } from '@renderer/utils/listSort'
 import { useQueueStore } from '@renderer/stores/queueStore'
 import { useAlbumActions } from '@renderer/components/MediaActions'
 import { SourceBadge } from '@renderer/components/SourceBadge'
+import { useVirtualGrid } from '@renderer/utils/useVirtualGrid'
 
 type AlbumsViewMode = 'albums' | 'recent'
 
@@ -24,6 +25,74 @@ function formatAlbumSort(sortBy: AlbumsSortBy): string {
   return ALBUMS_SORT_OPTIONS.find(o => o.value === sortBy)?.label ?? sortBy
 }
 
+const albumFolderIdsCache = new WeakMap<readonly Track[], readonly number[]>()
+
+function getAlbumFolderIds(tracks: readonly Track[]): readonly number[] {
+  let ids = albumFolderIdsCache.get(tracks)
+  if (!ids) {
+    const seen: number[] = []
+    for (let i = 0; i < tracks.length; i++) {
+      const fid = tracks[i].folderId
+      if (fid != null && !seen.includes(fid)) seen.push(fid)
+    }
+    ids = seen
+    albumFolderIdsCache.set(tracks, ids)
+  }
+  return ids
+}
+
+interface AlbumCardProps {
+  album: Album
+  onSelect: (al: Album) => void
+  onPlay: (al: Album, e?: MouseEvent<HTMLElement>) => void
+  onContextMenu: (e: MouseEvent<HTMLElement>, al: Album) => void
+}
+
+const AlbumCard = memo(function AlbumCard({ album: al, onSelect, onPlay, onContextMenu }: AlbumCardProps) {
+  const folderIds = getAlbumFolderIds(al.tracks)
+  return (
+    <div
+      className="card"
+      onClick={() => onSelect(al)}
+      onKeyDown={event => {
+        // Keys on the inner play button belong to that button.
+        if (event.target !== event.currentTarget) return
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        onSelect(al)
+      }}
+      onContextMenu={e => onContextMenu(e, al)}
+      role="button"
+      tabIndex={0}
+    >
+      <div className="art">
+        <Artwork album={al} size={220} radius={0} />
+        <div className="play-overlay">
+          <button
+            type="button"
+            className="pb"
+            onClick={e => {
+              onPlay(al, e)
+            }}
+            title="Play album"
+          >
+            <Icon name="play" size={14} />
+          </button>
+        </div>
+      </div>
+      <div className="ti">{al.title}</div>
+      <div className="su with-source">
+        <span>{[al.artist, al.year > 0 ? al.year : null].filter(Boolean).join(' · ')}</span>
+        <SourceBadge
+          folderIds={folderIds}
+          provider={al.tracks[0]?.provider}
+          appearance="icon"
+        />
+      </div>
+    </div>
+  )
+})
+
 export function AlbumsView({
   onSelect,
   mode = 'albums',
@@ -33,6 +102,8 @@ export function AlbumsView({
 }) {
   const albums = useVisibleAlbums()
   const [prefs, setPrefs] = useListPrefs('albums')
+  const deferredQuery = useDeferredValue(prefs.query)
+  const layout = useTweakStore(s => s.tweak.layout)
   const defaults = useMemo(() => createListPrefsDefaults(), [])
   const playNow = useQueueStore(s => s.playNow)
   const albumActions = useAlbumActions()
@@ -45,7 +116,7 @@ export function AlbumsView({
       return sortAlbums(albums, 'dateAdded', 'desc')
     }
 
-    const query = prefs.query.trim().toLowerCase()
+    const query = deferredQuery.trim().toLowerCase()
     const list = albums.filter(album => {
       if (prefs.onlyWithArtwork && !album.artworkPath) return false
 
@@ -57,13 +128,30 @@ export function AlbumsView({
     })
 
     return sortAlbums(list, prefs.sortBy, prefs.sortDir)
-  }, [mode, albums, prefs.onlyWithArtwork, prefs.query, prefs.sortBy, prefs.sortDir, prefs.yearMin, prefs.yearMax])
+  }, [mode, albums, prefs.onlyWithArtwork, deferredQuery, prefs.sortBy, prefs.sortDir, prefs.yearMin, prefs.yearMax])
 
-  const playAlbum = (album: Album, e?: MouseEvent<HTMLElement>) => {
+  const { setContainer, setGrid, window: vgrid } = useVirtualGrid(visibleAlbums.length, {
+    layoutKey: layout,
+  })
+
+  const onSelectRef = useRef(onSelect)
+  onSelectRef.current = onSelect
+  const openAlbumMenuRef = useRef(albumActions.openAlbumMenu)
+  openAlbumMenuRef.current = albumActions.openAlbumMenu
+
+  const handleSelect = useCallback((album: Album) => {
+    onSelectRef.current?.(album)
+  }, [])
+
+  const handlePlayAlbum = useCallback((album: Album, e?: MouseEvent<HTMLElement>) => {
     if (e) e.stopPropagation()
     if (!album.tracks || album.tracks.length === 0) return
     void playNow(album.tracks[0], album.tracks)
-  }
+  }, [playNow])
+
+  const handleContextMenu = useCallback((e: MouseEvent<HTMLElement>, album: Album) => {
+    openAlbumMenuRef.current(e, album)
+  }, [])
 
   if (albums.length === 0) {
     return (
@@ -87,6 +175,11 @@ export function AlbumsView({
       : `${visibleAlbums.length} álbum${visibleAlbums.length === 1 ? '' : 's'} · ` +
         `Ordenado por ${sortLabel}${prefs.sortDir === 'desc' ? ' · Desc' : ' · Asc'}` +
         (filters.length > 0 ? ` · Filtrado por ${filters.join(', ')}` : '')
+
+  const renderedAlbums = visibleAlbums.slice(vgrid.start, vgrid.end)
+  const containerStyle = vgrid.padTop > 0 || vgrid.padBottom > 0
+    ? { paddingTop: vgrid.padTop, paddingBottom: vgrid.padBottom }
+    : undefined
 
   return (
     <>
@@ -153,49 +246,18 @@ export function AlbumsView({
       {visibleAlbums.length === 0 ? (
         <div className="list-empty">No hay resultados para este filtro.</div>
       ) : (
-        <div className="grid">
-          {visibleAlbums.map(al => (
-            <div
-              key={al.id}
-              className="card"
-              onClick={() => onSelect?.(al)}
-              onKeyDown={event => {
-                // Keys on the inner play button belong to that button.
-                if (event.target !== event.currentTarget) return
-                if (event.key !== 'Enter' && event.key !== ' ') return
-                event.preventDefault()
-                onSelect?.(al)
-              }}
-              onContextMenu={e => albumActions.openAlbumMenu(e, al)}
-              role="button"
-              tabIndex={0}
-            >
-              <div className="art">
-                <Artwork album={al} radius={0} />
-                <div className="play-overlay">
-                  <button
-                    type="button"
-                    className="pb"
-                    onClick={e => {
-                      playAlbum(al, e)
-                    }}
-                    title="Play album"
-                  >
-                    <Icon name="play" size={14} />
-                  </button>
-                </div>
-              </div>
-              <div className="ti">{al.title}</div>
-              <div className="su with-source">
-                <span>{[al.artist, al.year > 0 ? al.year : null].filter(Boolean).join(' · ')}</span>
-                <SourceBadge
-                  folderIds={al.tracks.map(track => track.folderId)}
-                  provider={al.tracks[0]?.provider}
-                  appearance="icon"
-                />
-              </div>
-            </div>
-          ))}
+        <div ref={setContainer} style={containerStyle}>
+          <div className="grid" ref={setGrid}>
+            {renderedAlbums.map(al => (
+              <AlbumCard
+                key={al.id}
+                album={al}
+                onSelect={handleSelect}
+                onPlay={handlePlayAlbum}
+                onContextMenu={handleContextMenu}
+              />
+            ))}
+          </div>
         </div>
       )}
       {albumActions.elements}

@@ -5,11 +5,10 @@ import { getFolderCleanupService } from '../folder-cleanup/FolderCleanupService'
 import { assertNonEmptyString } from './validation'
 
 export function registerFolderCleanupChannel(): void {
-  const service = getFolderCleanupService()
-
-  ipcMain.handle('folder-cleanup:pending', () => service.pending())
+  ipcMain.handle('folder-cleanup:pending', () => getFolderCleanupService().pending())
 
   ipcMain.handle('folder-cleanup:confirm', async (event, proposalId: unknown) => {
+    const service = getFolderCleanupService()
     const id = assertNonEmptyString(proposalId, 'proposal id')
     const proposal = await service.requirePending(id)
     const executor = proposal.scope === 'device'
@@ -19,6 +18,6 @@ export function registerFolderCleanupChannel(): void {
   })
 
   ipcMain.handle('folder-cleanup:dismiss', (_, proposalId: unknown) =>
-    service.dismiss(assertNonEmptyString(proposalId, 'proposal id')),
+    getFolderCleanupService().dismiss(assertNonEmptyString(proposalId, 'proposal id')),
   )
 }

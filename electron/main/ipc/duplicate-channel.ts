@@ -92,46 +92,50 @@ function segmentRequest(value: unknown): DuplicateAuditionCompareSegmentRequest 
   return { segmentIndex }
 }
 
-export function registerDuplicateChannel(): void {
-  const runtime = getDuplicateRuntime()
-  const audition = getDuplicateAuditionService()
-  const resolution = getDuplicateResolutionService()
+let auditionInitialized = false
 
-  ipcMain.handle('duplicates:summary', () => runtime.summary())
+function getAudition() {
+  auditionInitialized = true
+  return getDuplicateAuditionService()
+}
+
+export function registerDuplicateChannel(): void {
+  ipcMain.handle('duplicates:summary', () => getDuplicateRuntime().summary())
   ipcMain.handle('duplicates:list', (_event, value: unknown) =>
-    runtime.service.listCandidates(listRequest(value)))
+    getDuplicateRuntime().service.listCandidates(listRequest(value)))
   ipcMain.handle('duplicates:detail', (_event, value: unknown) => {
-    const detail = runtime.service.getCandidate(candidateId(value))
+    const detail = getDuplicateRuntime().service.getCandidate(candidateId(value))
     if (!detail) throw new Error('El caso ya no está disponible.')
     return detail
   })
   ipcMain.handle('duplicates:reanalyze', () => {
-    runtime.scheduleAll({ force: true, delayMs: 0 })
+    getDuplicateRuntime().scheduleAll({ force: true, delayMs: 0 })
   })
   ipcMain.handle('duplicates:resolve', async (event, value: unknown) => {
     const request = resolutionRequest(value)
-    audition.pause()
-    const result = await resolution.resolve(
+    if (auditionInitialized) getDuplicateAuditionService().pause()
+    const result = await getDuplicateResolutionService().resolve(
       request,
       BrowserWindow.fromWebContents(event.sender) ?? undefined,
     )
-    await audition.invalidateCandidate(request.candidateId)
+    if (auditionInitialized) await getDuplicateAuditionService().invalidateCandidate(request.candidateId)
     return result
   })
 
   ipcMain.handle('duplicates:audition:open', (event, value: unknown) =>
-    audition.open(openRequest(value), BrowserWindow.fromWebContents(event.sender) ?? undefined))
-  ipcMain.handle('duplicates:audition:beginSession', () => audition.beginSession())
+    getAudition().open(openRequest(value), BrowserWindow.fromWebContents(event.sender) ?? undefined))
+  ipcMain.handle('duplicates:audition:beginSession', () => getAudition().beginSession())
   ipcMain.handle('duplicates:audition:play', (_event, value: unknown) =>
-    audition.play(side(value)))
-  ipcMain.handle('duplicates:audition:pause', () => audition.pause())
+    getAudition().play(side(value)))
+  ipcMain.handle('duplicates:audition:pause', () => getAudition().pause())
   ipcMain.handle('duplicates:audition:seek', (_event, value: unknown) =>
-    audition.seek(seekRequest(value)))
+    getAudition().seek(seekRequest(value)))
   ipcMain.handle('duplicates:audition:compareSegment', (_event, value: unknown) =>
-    audition.compareSegment(segmentRequest(value)))
-  ipcMain.handle('duplicates:audition:close', () => audition.close())
+    getAudition().compareSegment(segmentRequest(value)))
+  ipcMain.handle('duplicates:audition:close', () => getAudition().close())
 }
 
 export async function disposeDuplicateChannel(): Promise<void> {
+  if (!auditionInitialized) return
   try { await getDuplicateAuditionService().close() } catch { /* no active audition */ }
 }

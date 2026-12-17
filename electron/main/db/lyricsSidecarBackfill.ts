@@ -94,16 +94,30 @@ function writeRecoveryArchive(userDataPath: string, rows: BackfillRow[]): string
   return target
 }
 
+const RECOVERED_MARKER_SUFFIX = '.recovered'
+
+function markArchiveRecovered(archivePath: string): void {
+  try {
+    writeFileSync(`${archivePath}${RECOVERED_MARKER_SUFFIX}`, `${new Date().toISOString()}\n`, 'utf8')
+  } catch (err) {
+    console.warn(`[db] could not write lyrics recovery marker for ${archivePath}:`, err)
+  }
+}
+
 export function retryLyricsRecoveryArchives(
   userDataPath: string,
 ): { recovered: number; failed: number } {
   const dir = join(userDataPath, 'lyrics-recovery')
   if (!existsSync(dir)) return { recovered: 0, failed: 0 }
 
+  const entries = readdirSync(dir)
+  const entrySet = new Set(entries)
+
   let recovered = 0
   let failed = 0
-  for (const name of readdirSync(dir)) {
+  for (const name of entries) {
     if (!name.endsWith('.json')) continue
+    if (entrySet.has(`${name}${RECOVERED_MARKER_SUFFIX}`)) continue
     const archivePath = join(dir, name)
     let payload: LyricsRecoveryPayload
     try {
@@ -114,6 +128,7 @@ export function retryLyricsRecoveryArchives(
       continue
     }
 
+    let archiveFailed = 0
     for (const row of payload.entries) {
       const content = row.synced ?? row.plain
       if (!content || !row.path) continue
@@ -130,7 +145,12 @@ export function retryLyricsRecoveryArchives(
         recovered++
       } catch {
         failed++
+        archiveFailed++
       }
+    }
+
+    if (archiveFailed === 0) {
+      markArchiveRecovered(archivePath)
     }
   }
   return { recovered, failed }
@@ -197,6 +217,9 @@ export function materializeLyricsSidecars(
         err instanceof Error ? err.message : String(err),
       )
     }
+  }
+  if (failed === 0) {
+    markArchiveRecovered(recoveryPath)
   }
   console.log(
     `[db] archived ${rows.length} legacy lyrics row(s), materialized ${written}, failed ${failed}`,

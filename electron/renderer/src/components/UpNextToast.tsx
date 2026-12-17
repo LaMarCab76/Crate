@@ -1,7 +1,7 @@
 import { Artwork } from './Artwork'
 import { useAlbumByUiId } from '@renderer/stores/libraryStore'
 import { usePlaybackStore } from '@renderer/stores/playbackStore'
-import { useQueueUpNext } from '@renderer/stores/queueStore'
+import { useQueueStore } from '@renderer/stores/queueStore'
 import { useTweakStore } from '@renderer/stores/settingsStore'
 import { shouldShowUpNextToast } from '@renderer/utils/upNextToast'
 
@@ -11,25 +11,26 @@ interface UpNextToastProps {
 }
 
 export function UpNextToast({ variant, enabled = true }: UpNextToastProps) {
-  const track = usePlaybackStore(s => s.currentTrack)
-  const status = usePlaybackStore(s => s.status)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
   const startSec = useTweakStore(s => s.tweak.upNextToastStartSec)
   const endSec = useTweakStore(s => s.tweak.upNextToastEndSec)
-  const upNext = useQueueUpNext()[0]
+  const upNext = useQueueStore(s => s.tracks[s.currentIndex + 1] ?? null)
   const upNextAlbum = useAlbumByUiId(upNext?.albumId)
 
-  const remainingSec = durationSec > 0 ? durationSec - positionSec : 0
-  const show = shouldShowUpNextToast({
-    enabled,
-    hasTrack: track != null,
-    hasUpNext: upNext != null,
-    status,
-    durationSec,
-    remainingSec,
-    startSec,
-    endSec,
+  // Select a derived boolean so 4 Hz positionSec ticks only trigger a re-render
+  // when the toast crosses its visibility window boundary.
+  const show = usePlaybackStore(s => {
+    if (!enabled || !upNext) return false
+    const remainingSec = s.durationSec > 0 ? s.durationSec - s.positionSec : 0
+    return shouldShowUpNextToast({
+      enabled,
+      hasTrack: s.currentTrack != null,
+      hasUpNext: true,
+      status: s.status,
+      durationSec: s.durationSec,
+      remainingSec,
+      startSec,
+      endSec,
+    })
   })
 
   if (variant === 'side') {

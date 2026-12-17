@@ -80,3 +80,24 @@ test('combined mode merges album and track credits without duplicating tracks', 
   assert.equal(guestResult.trackCount, 2)
   assert.equal(guestResult.albums.length, 2)
 })
+
+test('indexed track pass merges normalized-duplicate artists and handles large libraries in linear time', () => {
+  const artistCount = 400
+  const artists = Array.from({ length: artistCount }, (_, i) => artist(i + 1, `Artist ${i + 1}`))
+  const duplicateAccent = artist(artistCount + 1, 'Ártist 1')
+  const manyAlbums = Array.from({ length: artistCount }, (_, i) => {
+    const primary = artists[i]
+    const tracks = [
+      track(i * 3 + 1, primary.id, primary.name),
+      track(i * 3 + 2, primary.id, primary.name),
+    ]
+    if (i === 0) tracks.push(track(99999, duplicateAccent.id, duplicateAccent.name))
+    return album(i + 1, primary.name, tracks, `cover-${i + 1}.jpg`)
+  })
+
+  const result = buildDisplayedArtists([...artists, duplicateAccent], manyAlbums, 'track')
+  assert.equal(result.length, artistCount)
+  const mergedFirst = result.find(item => item.id === 'ar1')
+  assert.equal(mergedFirst.trackCount, 3, 'duplicate normalized track artists should merge tracks in order')
+  assert.deepEqual(mergedFirst.albums[0].tracks.map(t => t.dbId), [1, 2, 99999])
+})

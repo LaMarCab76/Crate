@@ -107,6 +107,7 @@ interface ActivityCenterState {
 
 export const ACTIVITY_STORAGE_KEY = 'crate.activityCenter.v1'
 export const ACTIVITY_MAX_ITEMS = 100
+const ACTIVITY_PERSIST_DEBOUNCE_MS = 400
 
 const ACTIVE_STATUSES: ActivityStatus[] = ['queued', 'running', 'waiting']
 
@@ -157,7 +158,11 @@ function withoutTransientActivityTokens(item: ActivityItem): ActivityItem {
   return { ...item, metadata: withoutTransientPathTokens(item.metadata) }
 }
 
-function persistActivityCenterState(state: PersistedActivityCenterState): void {
+let pendingActivityPersist: PersistedActivityCenterState | null = null
+let activityPersistTimer: ReturnType<typeof setTimeout> | null = null
+let activityFlushListenersInstalled = false
+
+function writePersistedActivityCenterState(state: PersistedActivityCenterState): void {
   if (!storageAvailable()) return
   try {
     window.localStorage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify({
@@ -167,6 +172,44 @@ function persistActivityCenterState(state: PersistedActivityCenterState): void {
   } catch {
     // Best-effort UI history; storage failures should never block playback.
   }
+}
+
+export function flushPersistedActivityCenterState(): void {
+  if (activityPersistTimer != null) {
+    clearTimeout(activityPersistTimer)
+    activityPersistTimer = null
+  }
+  if (!pendingActivityPersist) return
+  const snapshot = pendingActivityPersist
+  pendingActivityPersist = null
+  writePersistedActivityCenterState(snapshot)
+}
+
+function ensureActivityFlushListeners(): void {
+  if (activityFlushListenersInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  activityFlushListenersInstalled = true
+  window.addEventListener('beforeunload', flushPersistedActivityCenterState)
+  window.addEventListener('pagehide', flushPersistedActivityCenterState)
+}
+
+function removeActivityFlushListeners(): void {
+  if (!activityFlushListenersInstalled || typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return
+  activityFlushListenersInstalled = false
+  window.removeEventListener('beforeunload', flushPersistedActivityCenterState)
+  window.removeEventListener('pagehide', flushPersistedActivityCenterState)
+}
+
+function persistActivityCenterState(state: PersistedActivityCenterState): void {
+  if (!storageAvailable()) return
+  ensureActivityFlushListeners()
+  pendingActivityPersist = state
+  if (activityPersistTimer != null) clearTimeout(activityPersistTimer)
+  activityPersistTimer = setTimeout(() => {
+    activityPersistTimer = null
+    const snapshot = pendingActivityPersist
+    pendingActivityPersist = null
+    if (snapshot) writePersistedActivityCenterState(snapshot)
+  }, ACTIVITY_PERSIST_DEBOUNCE_MS)
 }
 
 function readPersistedActivityCenterState(now = Date.now()): PersistedActivityCenterState {
@@ -1030,6 +1073,8 @@ initializeActivityCenterListeners()
 
 if (typeof import.meta !== 'undefined' && (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot) {
   (import.meta as { hot: { dispose: (cb: () => void) => void } }).hot.dispose(() => {
+    flushPersistedActivityCenterState()
+    removeActivityFlushListeners()
     if (activityListenerCleanups) {
       for (const off of activityListenerCleanups) off()
       activityListenerCleanups = null

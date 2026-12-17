@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useDeferredValue, useMemo } from 'react'
 import type { Playlist } from '@shared/types/library'
 import type { PlaylistTrackSortBy } from '@renderer/utils/listSort'
 import { Icon } from '@renderer/components/Icon'
@@ -29,20 +29,24 @@ function playlistSortLabel(sortBy: PlaylistTrackSortBy): string {
 
 export function PlaylistView({ playlist, kind }: Props) {
   const [prefs, setPrefs] = useListPrefs(kind)
+  const deferredQuery = useDeferredValue(prefs.query)
   const defaults = useMemo(() => createListPrefsDefaults(), [])
   const isFavoriteView = kind === 'favoriteTracks'
   const playNow = useQueueStore(state => state.playNow)
   const playShuffled = useQueueStore(state => state.playShuffled)
   const filteredTracks = useMemo(() => {
-    const query = prefs.query.trim()
+    const query = deferredQuery.trim()
     let next = playlist.tracks
     if (prefs.favoritesOnly) next = next.filter(t => t.loved)
     if (query) next = next.filter(t => trackMatchesQuery(t, query))
     return sortTracks(next, prefs.sortBy, prefs.sortDir)
-  }, [playlist.tracks, prefs.favoritesOnly, prefs.query, prefs.sortBy, prefs.sortDir])
+  }, [playlist.tracks, prefs.favoritesOnly, deferredQuery, prefs.sortBy, prefs.sortDir])
 
   const isEmptyPlaylist = playlist.tracks.length === 0
-  const total = filteredTracks.reduce((s, t) => s + t.d, 0)
+  const total = useMemo(
+    () => filteredTracks.reduce((s, t) => s + t.d, 0),
+    [filteredTracks],
+  )
   const filterBits = [
     ...prefs.query.trim() ? [`texto “${prefs.query.trim()}”`] : [],
     ...(prefs.favoritesOnly ? ['solo favoritas'] : []),

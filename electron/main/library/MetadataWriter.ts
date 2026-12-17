@@ -1,6 +1,18 @@
 import { accessSync, constants as fsConstants, copyFileSync, existsSync } from 'node:fs'
-import { ByteVector, File, Picture, PictureType, TagTypes, XiphComment, type IPicture, type Tag } from 'node-taglib-sharp'
+import { createRequire } from 'node:module'
+import type { File as TagLibFile, IPicture, Tag, XiphComment as TagLibXiphComment } from 'node-taglib-sharp'
 import type { TrackMetadataUpdatePayload } from '@shared/types/ipc-contract'
+
+type TagLibModule = typeof import('node-taglib-sharp')
+
+let taglibModule: TagLibModule | null = null
+
+function getTagLib(): TagLibModule {
+  if (!taglibModule) {
+    taglibModule = createRequire(import.meta.url)('node-taglib-sharp') as TagLibModule
+  }
+  return taglibModule
+}
 
 export interface MetadataArtworkPayload {
   data: Buffer
@@ -89,6 +101,7 @@ function ensureWritable(path: string): void {
 }
 
 function artworkPicture(artwork: MetadataArtworkPayload): IPicture {
+  const { ByteVector, Picture, PictureType } = getTagLib()
   const extension = extensionForMime(artwork.mimeType)
   const picture = Picture.fromFullData(
     ByteVector.fromByteArray(artwork.data),
@@ -109,15 +122,16 @@ function releaseText(value: string | null): string {
   return (value?.trim() || undefined) as unknown as string
 }
 
-function xiphComments(file: File): XiphComment[] {
+function xiphComments(file: TagLibFile): TagLibXiphComment[] {
+  const { TagTypes, XiphComment } = getTagLib()
   const tag: unknown = file.getTag(TagTypes.Xiph, false)
   if (tag instanceof XiphComment) return [tag]
   // Ogg containers group one comment per stream.
   const grouped = (tag as { comments?: unknown } | null | undefined)?.comments
-  return Array.isArray(grouped) ? grouped.filter((comment): comment is XiphComment => comment instanceof XiphComment) : []
+  return Array.isArray(grouped) ? grouped.filter((comment): comment is TagLibXiphComment => comment instanceof XiphComment) : []
 }
 
-function applyReleaseTags(file: File, tag: Tag, release: MetadataReleaseTags): void {
+function applyReleaseTags(file: TagLibFile, tag: Tag, release: MetadataReleaseTags): void {
   tag.isCompilation = release.isCompilation
   if (release.musicBrainzReleaseId !== undefined) tag.musicBrainzReleaseId = releaseText(release.musicBrainzReleaseId)
   if (release.musicBrainzReleaseGroupId !== undefined) tag.musicBrainzReleaseGroupId = releaseText(release.musicBrainzReleaseGroupId)
@@ -154,6 +168,7 @@ export function writeTrackMetadata(
 
   const shouldMutate = hasTextPayload(payload) || options.artwork != null || options.release != null
   const backupPath = shouldMutate && options.createBackup ? backupOnce(filePath) : null
+  const { File, PictureType } = getTagLib()
   const file = File.createFromPath(filePath)
   try {
     if (file.isPossiblyCorrupt) {

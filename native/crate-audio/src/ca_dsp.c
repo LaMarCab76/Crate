@@ -24,17 +24,66 @@ void ca_dsp_peaking_coeffs(ca_biquad_coeffs *c, double sample_rate, double cente
   c->a2 = (1.0 - alpha / A) / a0;
 }
 
-void ca_dsp_biquad_process(const ca_biquad_coeffs *c, ca_biquad_state *states, float *samples,
-                           uint32_t frames, int channels) {
+void ca_dsp_biquad_process(const ca_biquad_coeffs *restrict c, ca_biquad_state *restrict states,
+                           float *restrict samples, uint32_t frames, int channels) {
+  const double b0 = c->b0;
+  const double b1 = c->b1;
+  const double b2 = c->b2;
+  const double a1 = c->a1;
+  const double a2 = c->a2;
+
+  if (channels == 2) {
+    double z1_0 = states[0].z1, z2_0 = states[0].z2;
+    double z1_1 = states[1].z1, z2_1 = states[1].z2;
+    float *restrict p = samples;
+    for (uint32_t i = 0; i < frames; i++, p += 2) {
+      double x0 = p[0];
+      double x1 = p[1];
+      double y0 = b0 * x0 + z1_0;
+      double y1 = b0 * x1 + z1_1;
+      z1_0 = b1 * x0 - a1 * y0 + z2_0;
+      z1_1 = b1 * x1 - a1 * y1 + z2_1;
+      z2_0 = b2 * x0 - a2 * y0;
+      z2_1 = b2 * x1 - a2 * y1;
+      p[0] = (float)y0;
+      p[1] = (float)y1;
+    }
+    /* Flush denormals so a silent tail can't slow the callback down. */
+    if (fabs(z1_0) < 1e-30) z1_0 = 0.0;
+    if (fabs(z2_0) < 1e-30) z2_0 = 0.0;
+    if (fabs(z1_1) < 1e-30) z1_1 = 0.0;
+    if (fabs(z2_1) < 1e-30) z2_1 = 0.0;
+    states[0].z1 = z1_0;
+    states[0].z2 = z2_0;
+    states[1].z1 = z1_1;
+    states[1].z2 = z2_1;
+    return;
+  }
+  if (channels == 1) {
+    double z1 = states[0].z1;
+    double z2 = states[0].z2;
+    for (uint32_t i = 0; i < frames; i++) {
+      double x = samples[i];
+      double y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+      samples[i] = (float)y;
+    }
+    if (fabs(z1) < 1e-30) z1 = 0.0;
+    if (fabs(z2) < 1e-30) z2 = 0.0;
+    states[0].z1 = z1;
+    states[0].z2 = z2;
+    return;
+  }
   for (int ch = 0; ch < channels; ch++) {
     double z1 = states[ch].z1;
     double z2 = states[ch].z2;
     float *p = samples + ch;
     for (uint32_t i = 0; i < frames; i++, p += channels) {
       double x = *p;
-      double y = c->b0 * x + z1;
-      z1 = c->b1 * x - c->a1 * y + z2;
-      z2 = c->b2 * x - c->a2 * y;
+      double y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
       *p = (float)y;
     }
     /* Flush denormals so a silent tail can't slow the callback down. */
@@ -45,30 +94,71 @@ void ca_dsp_biquad_process(const ca_biquad_coeffs *c, ca_biquad_state *states, f
   }
 }
 
-void ca_dsp_levels(const float *samples, uint32_t frames, int channels, float out[4]) {
-  double peak[2] = {0, 0};
-  double sum[2] = {0, 0};
-  uint64_t count[2] = {0, 0};
-  for (uint32_t i = 0; i < frames; i++) {
-    const float *frame = samples + (uint64_t)i * (uint64_t)channels;
-    for (int c = 0; c < channels; c++) {
-      double v = frame[c];
-      double a = fabs(v);
-      int side = channels == 1 ? 0 : (c & 1);
-      if (a > peak[side]) peak[side] = a;
-      sum[side] += v * v;
-      count[side]++;
+void ca_dsp_levels(const float *restrict samples, uint32_t frames, int channels, float out[4]) {
+  if (frames == 0 || channels <= 0) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  if (channels == 2) {
+    double peak0 = 0.0, peak1 = 0.0;
+    double sum0 = 0.0, sum1 = 0.0;
+    const float *restrict p = samples;
+    for (uint32_t i = 0; i < frames; i++, p += 2) {
+      double v0 = p[0], v1 = p[1];
+      double a0 = fabs(v0), a1 = fabs(v1);
+      if (a0 > peak0) peak0 = a0;
+      if (a1 > peak1) peak1 = a1;
+      sum0 += v0 * v0;
+      sum1 += v1 * v1;
     }
+    out[0] = (float)peak0;
+    out[1] = (float)peak1;
+    out[2] = (float)sqrt(sum0 / (double)frames);
+    out[3] = (float)sqrt(sum1 / (double)frames);
+    return;
   }
   if (channels == 1) {
-    peak[1] = peak[0];
-    sum[1] = sum[0];
-    count[1] = count[0];
+    double peak0 = 0.0, sum0 = 0.0;
+    for (uint32_t i = 0; i < frames; i++) {
+      double v = samples[i];
+      double a = fabs(v);
+      if (a > peak0) peak0 = a;
+      sum0 += v * v;
+    }
+    float peak = (float)peak0;
+    float rms = (float)sqrt(sum0 / (double)frames);
+    out[0] = peak;
+    out[1] = peak;
+    out[2] = rms;
+    out[3] = rms;
+    return;
   }
-  for (int side = 0; side < 2; side++) {
-    out[side] = (float)peak[side];
-    out[2 + side] = count[side] ? (float)sqrt(sum[side] / (double)count[side]) : 0.0f;
+  double peak0 = 0.0, peak1 = 0.0;
+  double sum0 = 0.0, sum1 = 0.0;
+  for (uint32_t i = 0; i < frames; i++) {
+    const float *frame = samples + (uint64_t)i * (uint64_t)channels;
+    int c = 0;
+    for (; c + 1 < channels; c += 2) {
+      double v0 = frame[c], v1 = frame[c + 1];
+      double a0 = fabs(v0), a1 = fabs(v1);
+      if (a0 > peak0) peak0 = a0;
+      if (a1 > peak1) peak1 = a1;
+      sum0 += v0 * v0;
+      sum1 += v1 * v1;
+    }
+    if (c < channels) {
+      double v0 = frame[c];
+      double a0 = fabs(v0);
+      if (a0 > peak0) peak0 = a0;
+      sum0 += v0 * v0;
+    }
   }
+  uint64_t count0 = (uint64_t)frames * (uint64_t)((channels + 1) / 2);
+  uint64_t count1 = (uint64_t)frames * (uint64_t)(channels / 2);
+  out[0] = (float)peak0;
+  out[1] = (float)peak1;
+  out[2] = count0 ? (float)sqrt(sum0 / (double)count0) : 0.0f;
+  out[3] = count1 ? (float)sqrt(sum1 / (double)count1) : 0.0f;
 }
 
 void ca_dsp_dither(float *samples, uint32_t count, int bits, uint32_t *rng) {
@@ -82,7 +172,7 @@ void ca_dsp_dither(float *samples, uint32_t count, int bits, uint32_t *rng) {
   }
 }
 
-void ca_dsp_to_s16(const float *in, int16_t *out, uint32_t count) {
+void ca_dsp_to_s16(const float *restrict in, int16_t *restrict out, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     double v = nearbyint((double)in[i] * 32768.0);
     if (v > 32767.0) v = 32767.0;
@@ -91,7 +181,7 @@ void ca_dsp_to_s16(const float *in, int16_t *out, uint32_t count) {
   }
 }
 
-void ca_dsp_to_s24(const float *in, uint8_t *out, uint32_t count) {
+void ca_dsp_to_s24(const float *restrict in, uint8_t *restrict out, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     double v = nearbyint((double)in[i] * 8388608.0);
     if (v > 8388607.0) v = 8388607.0;
@@ -103,7 +193,7 @@ void ca_dsp_to_s24(const float *in, uint8_t *out, uint32_t count) {
   }
 }
 
-void ca_dsp_to_s32(const float *in, int32_t *out, uint32_t count) {
+void ca_dsp_to_s32(const float *restrict in, int32_t *restrict out, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     double v = nearbyint((double)in[i] * 2147483648.0);
     if (v > 2147483647.0) v = 2147483647.0;

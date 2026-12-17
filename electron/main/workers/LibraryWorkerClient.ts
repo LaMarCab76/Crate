@@ -3,7 +3,9 @@
 // built-in message channel (one peer, so MessageChannelMain isn't needed).
 //
 // Design notes:
-// - Lazy spawn on first use; re-spawn on the next call after a crash.
+// - Lazy spawn on first use; shuts down after IDLE_SHUTDOWN_MS with no active
+//   jobs so the worker doesn't hold 30–60 MB RSS forever, respawning
+//   transparently on the next request.
 // - Every heavy call degrades gracefully: on init timeout / crash / disabled the
 //   returned promise rejects, and callers fall back to their in-main path.
 // - The worker is DB-free; this client passes it only file paths and resolved
@@ -13,8 +15,14 @@ import { app, utilityProcess, type UtilityProcess } from 'electron'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { TrackMetadata } from '../library/MetadataExtractor'
+import { LibraryCollectionError, type CollectedFileEntry } from '../library/libraryFileCollector'
 import type { LyricsIndexEntry } from '@shared/types/lyrics-index'
-import type { LyricsScanTask, WorkerRequest, WorkerResponse } from './protocol'
+import type {
+  LyricsScanTask,
+  MetadataParseTask,
+  WorkerRequest,
+  WorkerResponse,
+} from './protocol'
 
 // Bundled into out/main/index.js, so this resolves to out/main/ — the same dir
 // the worker entry is emitted to (out/main/library-worker.js).
@@ -22,6 +30,8 @@ const dirname = fileURLToPath(new URL('.', import.meta.url))
 const WORKER_PATH = join(dirname, 'library-worker.js')
 
 const INIT_TIMEOUT_MS = 10_000
+// Reclaim worker RSS after 60s of inactivity with 0 active jobs.
+const IDLE_SHUTDOWN_MS = 60_000
 // After this many unexpected exits in a session, stop trying and let every
 // caller fall back to the in-main path for the rest of the session.
 const MAX_CRASHES = 3
@@ -40,6 +50,8 @@ class LibraryWorkerClient {
   private child: UtilityProcess | null = null
   private readyPromise: Promise<void> | null = null
   private pending = new Map<number, Pending>()
+  private intentionalExits = new WeakSet<UtilityProcess>()
+  private idleTimer: NodeJS.Timeout | null = null
   private nextId = 1
   private crashCount = 0
   private disposing = false
@@ -49,16 +61,25 @@ class LibraryWorkerClient {
     return this.crashCount >= MAX_CRASHES
   }
 
-  // Parse music metadata for `files` off the main thread. Streams one item per
-  // file (artwork already saved to disk by the worker) so the caller can write
-  // each row to the DB as it arrives. Resolves when all files are processed.
-  async parseMetadata(files: string[], onItem: MetadataItemHandler, onProgress?: ProgressHandler): Promise<void> {
+  // Parse music metadata for `files` off the main thread. Streams results in
+  // micro-batches (artwork already saved to disk by the worker) and invokes
+  // `onItem` for each entry so the caller can batch DB writes in main.
+  async parseMetadata(
+    files: Array<string | MetadataParseTask>,
+    onItem: MetadataItemHandler,
+    onProgress?: ProgressHandler,
+  ): Promise<void> {
     if (files.length === 0) return
     await this.send(
       id => ({ kind: 'parseMetadata', id, files }),
       msg => {
-        if (msg.kind === 'metadataItem') onItem(msg.path, msg.md, msg.error)
-        else if (msg.kind === 'progress') onProgress?.(msg.done, msg.total)
+        if (msg.kind === 'metadataBatch') {
+          for (const item of msg.items) onItem(item.path, item.md, item.error)
+        } else if (msg.kind === 'metadataItem') {
+          onItem(msg.path, msg.md, msg.error)
+        } else if (msg.kind === 'progress') {
+          onProgress?.(msg.done, msg.total)
+        }
       },
     )
   }
@@ -69,27 +90,53 @@ class LibraryWorkerClient {
     await this.send(
       id => ({ kind: 'scanLyrics', id, tracks }),
       msg => {
-        if (msg.kind === 'lyricsItem') onEntry(msg.trackId, msg.entry)
-        else if (msg.kind === 'progress') onProgress?.(msg.done, msg.total)
+        if (msg.kind === 'lyricsBatch') {
+          for (const item of msg.items) onEntry(item.trackId, item.entry)
+        } else if (msg.kind === 'lyricsItem') {
+          onEntry(msg.trackId, msg.entry)
+        } else if (msg.kind === 'progress') {
+          onProgress?.(msg.done, msg.total)
+        }
       },
     )
   }
 
+  // Walk a library root and async-stat every matching audio file off the main
+  // thread. Reconstructs LibraryCollectionError on unreadable directories so
+  // callers preserve the catalog.
+  async collectAudioWithStats(root: string, audioExtensions: string[]): Promise<CollectedFileEntry[]> {
+    let files: CollectedFileEntry[] = []
+    await this.send(
+      id => ({ kind: 'collectAudioWithStats', id, root, audioExtensions }),
+      msg => {
+        if (msg.kind === 'collectedAudio') files = msg.files
+      },
+    )
+    return files
+  }
+
   dispose(): void {
     this.disposing = true
+    this.clearIdleTimer()
     this.rejectAll(new Error('library worker disposed'))
-    this.child?.kill()
+    const child = this.child
     this.child = null
     this.readyPromise = null
+    if (child) {
+      this.intentionalExits.add(child)
+      child.kill()
+    }
   }
 
   // --- internals ----------------------------------------------------------
 
   private async send(build: (id: number) => WorkerRequest, onMessage: (msg: WorkerResponse) => void): Promise<void> {
     if (this.disabled) throw new Error('library worker disabled after repeated crashes')
+    this.clearIdleTimer()
     await this.ensureReady()
     const child = this.child
     if (!child) throw new Error('library worker is not running')
+    this.clearIdleTimer()
     const id = this.nextId++
     return new Promise<void>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onMessage })
@@ -111,13 +158,22 @@ class LibraryWorkerClient {
     })
     this.child = child
     this.disposing = false
-    child.on('message', (msg: WorkerResponse) => this.dispatch(msg))
-    child.on('exit', code => this.onExit(code))
+    child.on('message', (msg: WorkerResponse) => {
+      if (this.child !== child) return
+      this.dispatch(msg)
+    })
+    child.on('exit', code => this.onExit(child, code))
 
     return new Promise<void>((resolve, reject) => {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        if (this.child === child) {
+          this.intentionalExits.add(child)
+          this.child = null
+          this.readyPromise = null
+          child.kill()
+        }
         reject(new Error('library worker init timed out'))
       }, INIT_TIMEOUT_MS)
       this.pending.set(id, {
@@ -127,6 +183,7 @@ class LibraryWorkerClient {
       })
       // Post init only once the child is up so the message isn't dropped.
       child.once('spawn', () => {
+        if (this.child !== child) return
         child.postMessage({ kind: 'init', id, artworkDir: join(app.getPath('userData'), 'artwork') })
       })
     })
@@ -138,24 +195,59 @@ class LibraryWorkerClient {
     if (msg.kind === 'ready' || msg.kind === 'done') {
       this.pending.delete(msg.id)
       p.resolve()
+      this.scheduleIdleShutdownIfQuiet()
     } else if (msg.kind === 'error') {
       this.pending.delete(msg.id)
-      p.reject(new Error(msg.message))
+      const err =
+        msg.errorName === 'LibraryCollectionError' && msg.errorPath
+          ? new LibraryCollectionError(msg.errorPath, new Error(msg.message))
+          : new Error(msg.message)
+      p.reject(err)
+      this.scheduleIdleShutdownIfQuiet()
     } else {
       p.onMessage(msg)
     }
   }
 
-  private onExit(code: number | undefined): void {
-    const wasDisposing = this.disposing
-    this.child = null
-    this.readyPromise = null
-    this.rejectAll(new Error(`library worker exited (code ${code ?? 'unknown'})`))
-    if (!wasDisposing) {
+  private onExit(child: UtilityProcess, code: number | undefined): void {
+    const wasIntentional = this.intentionalExits.has(child) || this.disposing
+    if (this.child === child) {
+      this.child = null
+      this.readyPromise = null
+      this.clearIdleTimer()
+      this.rejectAll(new Error(`library worker exited (code ${code ?? 'unknown'})`))
+    }
+    if (!wasIntentional) {
       this.crashCount += 1
       console.error(`[library-worker] exited unexpectedly (code ${code ?? 'unknown'}), crash #${this.crashCount}`)
     }
-    this.disposing = false
+    if (!this.child) this.disposing = false
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
+
+  private scheduleIdleShutdownIfQuiet(): void {
+    if (this.pending.size > 0 || !this.child || this.disposing) return
+    this.clearIdleTimer()
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null
+      this.shutdownIdle()
+    }, IDLE_SHUTDOWN_MS)
+    this.idleTimer.unref?.()
+  }
+
+  private shutdownIdle(): void {
+    if (this.pending.size > 0 || !this.child || this.disposing) return
+    const child = this.child
+    this.intentionalExits.add(child)
+    this.child = null
+    this.readyPromise = null
+    child.kill()
   }
 
   private rejectAll(err: Error): void {

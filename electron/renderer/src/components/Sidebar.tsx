@@ -1,4 +1,4 @@
-import { type CSSProperties, type KeyboardEvent } from 'react'
+import { type CSSProperties, type KeyboardEvent, memo, useMemo } from 'react'
 import type { Artist, Playlist } from '@shared/types/library'
 import { Artwork } from './Artwork'
 import type { DeviceConnectTarget } from './DeviceConnectModal'
@@ -49,6 +49,25 @@ function SectionLabel({ label, onAdd, title }: { label: string; onAdd?: () => vo
   )
 }
 
+interface SidebarItemProps {
+  id: string
+  selectedKey: string | null
+  icon: IconName
+  label: string
+  badge?: string | number
+  onClick: () => void
+}
+
+const Item = memo(function Item({ id, selectedKey, icon, label, badge, onClick }: SidebarItemProps) {
+  return (
+    <div className={`sb-item ${selectedKey === id ? 'active' : ''}`} onClick={onClick} onKeyDown={activateOnKey(onClick)} role="button" tabIndex={0}>
+      <span className="ic"><Icon name={icon} size={15} /></span>
+      <span>{label}</span>
+      {badge != null && <span className="badge">{badge}</span>}
+    </div>
+  )
+})
+
 export function Sidebar({
   setView,
   selectedKey,
@@ -75,16 +94,11 @@ export function Sidebar({
   }
   const addDevice = () => setView({ kind: 'devices' })
 
-  const Item = ({ id, icon, label, badge, onClick }: { id: string; icon: IconName; label: string; badge?: string | number; onClick: () => void }) => (
-    <div className={`sb-item ${selectedKey === id ? 'active' : ''}`} onClick={onClick} onKeyDown={activateOnKey(onClick)} role="button" tabIndex={0}>
-      <span className="ic"><Icon name={icon} size={15} /></span>
-      <span>{label}</span>
-      {badge != null && <span className="badge">{badge}</span>}
-    </div>
-  )
-  const connectedRoots = new Set(devices.map(device => device.rootPath))
-  const visibleDevices = visibleSidebarDevices(devices)
-  const visibleCandidates = candidates.filter(candidate => !connectedRoots.has(candidate.rootPath))
+  const visibleDevices = useMemo(() => visibleSidebarDevices(devices), [devices])
+  const visibleCandidates = useMemo(() => {
+    const connectedRoots = new Set(devices.map(device => device.rootPath))
+    return candidates.filter(candidate => !connectedRoots.has(candidate.rootPath))
+  }, [candidates, devices])
 
   return (
     <div
@@ -101,16 +115,16 @@ export function Sidebar({
         </div>
 
         <SectionLabel label="Library" onAdd={addLibrary} title="Add library folder" />
-        <Item id="songs"     icon="song"     label="Songs"           badge={trackCount > 0 ? trackCount : undefined} onClick={() => setView({ kind: 'library' })} />
-        <Item id="albums"    icon="album"    label="Albums"          onClick={() => setView({ kind: 'albums' })} />
-        <Item id="artists"   icon="artist"   label="Artists"         onClick={() => setView({ kind: 'artists' })} />
-        <Item id="genres"    icon="genre"    label="Genres"          onClick={() => setView({ kind: 'genres' })} />
-        <Item id="recent"    icon="recent"   label="Recently Added"  onClick={() => setView({ kind: 'recent' })} />
-        <Item id="duplicates" icon="duplicate" label="Duplicados" badge={duplicateCount > 0 ? duplicateCount : undefined} onClick={() => setView({ kind: 'duplicates' })} />
+        <Item id="songs" selectedKey={selectedKey} icon="song" label="Songs" badge={trackCount > 0 ? trackCount : undefined} onClick={() => setView({ kind: 'library' })} />
+        <Item id="albums" selectedKey={selectedKey} icon="album" label="Albums" onClick={() => setView({ kind: 'albums' })} />
+        <Item id="artists" selectedKey={selectedKey} icon="artist" label="Artists" onClick={() => setView({ kind: 'artists' })} />
+        <Item id="genres" selectedKey={selectedKey} icon="genre" label="Genres" onClick={() => setView({ kind: 'genres' })} />
+        <Item id="recent" selectedKey={selectedKey} icon="recent" label="Recently Added" onClick={() => setView({ kind: 'recent' })} />
+        <Item id="duplicates" selectedKey={selectedKey} icon="duplicate" label="Duplicados" badge={duplicateCount > 0 ? duplicateCount : undefined} onClick={() => setView({ kind: 'duplicates' })} />
 
         <SectionLabel label="Devices" onAdd={addDevice} title="Administrar dispositivos" />
         {visibleDevices.length === 0 && (
-          <Item id="devices" icon="device" label="Ajustes de dispositivos" onClick={() => setView({ kind: 'devices' })} />
+          <Item id="devices" selectedKey={selectedKey} icon="device" label="Ajustes de dispositivos" onClick={() => setView({ kind: 'devices' })} />
         )}
         {visibleDevices.map(device => {
           const deviceKeyPrefix = `dev-${device.id}-`

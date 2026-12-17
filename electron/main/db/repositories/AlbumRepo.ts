@@ -3,21 +3,19 @@ import type { DbAlbum } from '@shared/types/db'
 import { normalizeName, sortKey } from './normalize.ts'
 
 export class AlbumRepo {
-  private db: BetterSqliteDatabase
   private stmtByKey
   private stmtById
   private stmtAll
   private stmtByArtist
   private stmtInsert
   private stmtSetFavorite
+  private stmtEnrichReleaseMetadata
+  private stmtReplaceReleaseMetadataIfEmpty
 
   constructor(db: BetterSqliteDatabase) {
-    this.db = db
     this.stmtByKey = db.prepare<[string, string | null, string | null], DbAlbum>(`
       SELECT * FROM albums
-      WHERE normalized_name = ?
-        AND (album_artist IS ? OR album_artist = ?)
-        AND (year IS ? OR year = ?)
+      WHERE normalized_name = ? AND album_artist IS ? AND year IS ?
     `)
     this.stmtById = db.prepare<[number], DbAlbum>(`SELECT * FROM albums WHERE id = ?`)
     this.stmtAll = db.prepare<unknown[], DbAlbum>(`
@@ -37,11 +35,32 @@ export class AlbumRepo {
     this.stmtSetFavorite = db.prepare<[number, number, number]>(
       `UPDATE albums SET is_favorite = ?, state_updated_at = ? WHERE id = ?`,
     )
+    this.stmtEnrichReleaseMetadata = db.prepare<
+      [string | null, number, string | null, string | null, string | null, number]
+    >(`
+      UPDATE albums
+      SET release_type = COALESCE(?, release_type),
+          is_compilation = MAX(is_compilation, ?),
+          musicbrainz_album_id = COALESCE(?, musicbrainz_album_id),
+          musicbrainz_release_group_id = COALESCE(?, musicbrainz_release_group_id),
+          release_date = COALESCE(?, release_date)
+      WHERE id = ?
+    `)
+    this.stmtReplaceReleaseMetadataIfEmpty = db.prepare<
+      [string | null, number, string | null, string | null, string | null, number]
+    >(`
+      UPDATE albums
+      SET release_type = ?,
+          is_compilation = ?,
+          musicbrainz_album_id = ?,
+          musicbrainz_release_group_id = ?,
+          release_date = ?
+      WHERE id = ? AND track_count = 0
+    `)
   }
 
   getOrCreate(title: string, albumArtist: string | null, year: string | null): DbAlbum {
     const normalized = normalizeName(title)
-    // Two-arg trick for IS NULL or = ?: we need to bind albumArtist twice and year twice.
     const existing = this.findExisting(normalized, albumArtist, year)
     if (existing) return existing
     const result = this.stmtInsert.run(title, normalized, sortKey(title), albumArtist, year, new Date().toISOString())
@@ -49,29 +68,7 @@ export class AlbumRepo {
   }
 
   private findExisting(normalized: string, albumArtist: string | null, year: string | null): DbAlbum | undefined {
-    // Use a query that handles NULLs explicitly because SQLite's = treats NULL = NULL as false.
-    if (albumArtist === null && year === null) {
-      const r = this.db
-        .prepare<[string], DbAlbum>(`SELECT * FROM albums WHERE normalized_name = ? AND album_artist IS NULL AND year IS NULL`)
-        .get(normalized)
-      return r
-    }
-    if (albumArtist === null) {
-      const r = this.db
-        .prepare<[string, string], DbAlbum>(`SELECT * FROM albums WHERE normalized_name = ? AND album_artist IS NULL AND year = ?`)
-        .get(normalized, year as string)
-      return r
-    }
-    if (year === null) {
-      const r = this.db
-        .prepare<[string, string], DbAlbum>(`SELECT * FROM albums WHERE normalized_name = ? AND album_artist = ? AND year IS NULL`)
-        .get(normalized, albumArtist)
-      return r
-    }
-    const r = this.db
-      .prepare<[string, string, string], DbAlbum>(`SELECT * FROM albums WHERE normalized_name = ? AND album_artist = ? AND year = ?`)
-      .get(normalized, albumArtist, year)
-    return r
+    return this.stmtByKey.get(normalized, albumArtist, year)
   }
 
   getById(id: number): DbAlbum | undefined {
@@ -98,15 +95,7 @@ export class AlbumRepo {
     releaseDate?: string | null
   }): void {
     const releaseType = metadata.releaseTypes?.map(value => value.trim()).filter(Boolean).join(', ') || null
-    this.db.prepare(`
-      UPDATE albums
-      SET release_type = COALESCE(?, release_type),
-          is_compilation = MAX(is_compilation, ?),
-          musicbrainz_album_id = COALESCE(?, musicbrainz_album_id),
-          musicbrainz_release_group_id = COALESCE(?, musicbrainz_release_group_id),
-          release_date = COALESCE(?, release_date)
-      WHERE id = ?
-    `).run(
+    this.stmtEnrichReleaseMetadata.run(
       releaseType,
       metadata.isCompilation ? 1 : 0,
       metadata.musicbrainzAlbumId ?? null,
@@ -129,15 +118,7 @@ export class AlbumRepo {
     releaseDate?: string | null
   }): boolean {
     const releaseType = metadata.releaseTypes?.map(value => value.trim()).filter(Boolean).join(', ') || null
-    const result = this.db.prepare(`
-      UPDATE albums
-      SET release_type = ?,
-          is_compilation = ?,
-          musicbrainz_album_id = ?,
-          musicbrainz_release_group_id = ?,
-          release_date = ?
-      WHERE id = ? AND track_count = 0
-    `).run(
+    const result = this.stmtReplaceReleaseMetadataIfEmpty.run(
       releaseType,
       metadata.isCompilation ? 1 : 0,
       metadata.musicbrainzAlbumId ?? null,

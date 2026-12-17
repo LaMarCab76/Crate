@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { LibraryProvider, SourceBadgePresentation, SourceDisplayPreferences } from '@shared/types/library-locations'
 import { useLibraryLocationsStore, type LibraryLocation } from '@renderer/stores/libraryLocationsStore'
 import { useTweakStore } from '@renderer/stores/settingsStore'
@@ -25,14 +26,28 @@ interface SourceBadgeProps {
   locationOverride?: LibraryLocation
 }
 
+const locationsByIdCache = new WeakMap<readonly LibraryLocation[], Map<number, LibraryLocation>>()
+
+function getLocationsById(locations: readonly LibraryLocation[]): Map<number, LibraryLocation> {
+  let map = locationsByIdCache.get(locations)
+  if (!map) {
+    map = new Map<number, LibraryLocation>()
+    for (let i = 0; i < locations.length; i++) {
+      const location = locations[i]
+      map.set(location.id, location)
+    }
+    locationsByIdCache.set(locations, map)
+  }
+  return map
+}
+
 function ProviderPart({
-  provider,
+  config,
   presentation,
 }: {
-  provider: LibraryProvider
+  config: SourceDisplayPreferences['providers'][LibraryProvider]
   presentation: SourceBadgePresentation
 }) {
-  const config = useTweakStore(state => state.tweak.sourceDisplay.providers[provider])
   return (
     <span className="source-badge-part">
       {(presentation === 'icon' || presentation === 'both') && <Icon name={config.icon} size={12} />}
@@ -43,18 +58,22 @@ function ProviderPart({
 
 function describeLocations(
   ids: readonly number[],
-  locations: readonly LibraryLocation[],
+  locationsById: Map<number, LibraryLocation>,
   providers: SourceDisplayPreferences['providers'],
 ): string {
-  const selected = ids
-    .map(id => locations.find(location => location.id === id))
-    .filter((location): location is LibraryLocation => location != null)
-  return selected.length > 0
-    ? selected.map(location => `${location.name} · ${providers[location.provider].name} · ${location.remotePath ?? location.path}`).join('\n')
+  const parts: string[] = []
+  for (let i = 0; i < ids.length; i++) {
+    const location = locationsById.get(ids[i])
+    if (location != null) {
+      parts.push(`${location.name} · ${providers[location.provider].name} · ${location.remotePath ?? location.path}`)
+    }
+  }
+  return parts.length > 0
+    ? parts.join('\n')
     : 'Varias ubicaciones de biblioteca'
 }
 
-export function SourceBadge({
+function SourceBadgeInner({
   folderId,
   folderIds,
   provider: providerFallback = 'local',
@@ -65,11 +84,28 @@ export function SourceBadge({
 }: SourceBadgeProps) {
   const locations = useLibraryLocationsStore(state => state.locations)
   const prefs = useTweakStore(state => state.tweak.sourceDisplay)
-  const ids = [...new Set((folderIds ?? [folderId]).filter((id): id is number => id != null))]
-  const appearanceClass = appearance === 'plain' ? ' plain' : ''
+  const locationsById = getLocationsById(locations)
 
+  let firstId: number | null = null
+  let uniqueIds: number[] | null = null
+  if (folderIds == null) {
+    firstId = folderId ?? null
+  } else {
+    for (let i = 0; i < folderIds.length; i++) {
+      const id = folderIds[i]
+      if (id == null) continue
+      if (firstId == null) {
+        firstId = id
+      } else if (id !== firstId) {
+        if (!uniqueIds) uniqueIds = [firstId, id]
+        else if (!uniqueIds.includes(id)) uniqueIds.push(id)
+      }
+    }
+  }
+
+  const appearanceClass = appearance === 'plain' ? ' plain' : ''
   const location = locationOverride
-    ?? (ids[0] == null ? null : locations.find(candidate => candidate.id === ids[0]) ?? null)
+    ?? (firstId == null ? null : locationsById.get(firstId) ?? null)
   const provider = location?.provider ?? providerFallback
   const providerConfig = prefs.providers[provider]
   const fullName = location?.name ?? providerConfig.name
@@ -77,8 +113,8 @@ export function SourceBadge({
   const accessibleName = `${fullName} · ${providerConfig.name} · ${fullPath}`
   // Items spread over several library locations name every one of them, in
   // both the full badge and the icon-only form (album / artist cards).
-  const isMixed = ids.length > 1
-  const mixedTitle = isMixed ? describeLocations(ids, locations, prefs.providers) : ''
+  const isMixed = uniqueIds != null
+  const mixedTitle = uniqueIds != null ? describeLocations(uniqueIds, locationsById, prefs.providers) : ''
 
   if (appearance === 'icon') {
     return (
@@ -120,7 +156,9 @@ export function SourceBadge({
         </span>
       )}
       {showLocation && showProvider && <span className="source-badge-separator" aria-hidden>·</span>}
-      {showProvider && <ProviderPart provider={provider} presentation={prefs.providerPresentation} />}
+      {showProvider && <ProviderPart config={providerConfig} presentation={prefs.providerPresentation} />}
     </span>
   )
 }
+
+export const SourceBadge = memo(SourceBadgeInner)

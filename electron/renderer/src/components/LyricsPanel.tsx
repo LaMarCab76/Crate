@@ -26,8 +26,6 @@ type LyricsLineSplit = { first: string; second: string }
 type LyricsFlowSnapshot = {
   trackId: number | null
   parsed: object | null
-  positionSec: number
-  displayTimeSec: number
   totalOffsetMs: number
   activeIndex: number
   tops: Map<number, number>
@@ -63,6 +61,59 @@ const LYRICS_WAIT_GAP_THRESHOLD_SEC = 1
 // available width) before we stop favouring a fuller top line. Higher = fills
 // the first row more greedily; 0 = perfectly balanced split.
 const LYRICS_SPLIT_BALANCE_TOLERANCE = 0.4
+const LYRICS_SPLIT_CACHE_MAX = 2000
+
+type LyricsMeasureSpec = {
+  font: string
+  letterSpacingPx: number
+  chromeWidth: number
+  fontKey: string
+}
+
+let sharedMeasureCtx: CanvasRenderingContext2D | null | undefined
+const lyricsLineSplitCache = new Map<string, LyricsLineSplit | null>()
+const fullSongSplitCache = new WeakMap<object, Map<string, Map<number, LyricsLineSplit>>>()
+
+function getLyricsMeasureContext(): CanvasRenderingContext2D | null {
+  if (sharedMeasureCtx !== undefined) return sharedMeasureCtx
+  if (typeof document === 'undefined') {
+    sharedMeasureCtx = null
+    return null
+  }
+  const canvas = document.createElement('canvas')
+  sharedMeasureCtx = canvas.getContext('2d')
+  return sharedMeasureCtx
+}
+
+function readLyricsMeasureSpec(measureNode: HTMLLIElement): LyricsMeasureSpec {
+  const style = window.getComputedStyle(measureNode)
+  const font = style.font && style.font.trim().length > 0
+    ? style.font
+    : `${style.fontStyle || 'normal'} ${style.fontVariant || 'normal'} ${style.fontWeight || '400'} ${style.fontSize || '13px'} ${style.fontFamily || 'sans-serif'}`
+  const letterSpacingPx = style.letterSpacing && style.letterSpacing !== 'normal'
+    ? (Number.parseFloat(style.letterSpacing) || 0)
+    : 0
+  const chromeWidth =
+    (Number.parseFloat(style.paddingLeft || '0') || 0)
+    + (Number.parseFloat(style.paddingRight || '0') || 0)
+    + (Number.parseFloat(style.borderLeftWidth || '0') || 0)
+    + (Number.parseFloat(style.borderRightWidth || '0') || 0)
+  return {
+    font,
+    letterSpacingPx,
+    chromeWidth,
+    fontKey: `${font}|${letterSpacingPx.toFixed(2)}|${chromeWidth.toFixed(1)}`,
+  }
+}
+
+function cacheLyricsSplit(key: string, value: LyricsLineSplit | null): LyricsLineSplit | null {
+  if (lyricsLineSplitCache.size >= LYRICS_SPLIT_CACHE_MAX) {
+    const oldest = lyricsLineSplitCache.keys().next().value
+    if (oldest !== undefined) lyricsLineSplitCache.delete(oldest)
+  }
+  lyricsLineSplitCache.set(key, value)
+  return value
+}
 const FLOW_INSTANT_VISUAL_TRANSITION = [
   `opacity var(--lyr-flow-tone-duration, ${FLOW_TONE_DURATION_MS}ms) ease var(--lyr-flow-tone-delay, 0ms)`,
   `color var(--lyr-flow-tone-duration, ${FLOW_TONE_DURATION_MS}ms) ease var(--lyr-flow-tone-delay, 0ms)`,
@@ -198,9 +249,21 @@ function waitLineStyle(range: LyricsWaitRange, adjustedTimeSec: number): LyricsF
   }
 }
 
-function measureLyricsText(node: HTMLLIElement, text: string): number {
-  node.textContent = text
-  return node.getBoundingClientRect().width
+function measureLyricsText(
+  spec: LyricsMeasureSpec,
+  text: string,
+  fallbackNode: HTMLLIElement,
+  ctx: CanvasRenderingContext2D | null,
+): number {
+  if (ctx) {
+    const raw = ctx.measureText(text).width
+    const extraSpacing = spec.letterSpacingPx !== 0 && text.length > 1
+      ? (text.length - 1) * spec.letterSpacingPx
+      : 0
+    return raw + extraSpacing + spec.chromeWidth
+  }
+  fallbackNode.textContent = text
+  return fallbackNode.getBoundingClientRect().width
 }
 
 type LyricsLineSplitCandidate = {
@@ -211,20 +274,33 @@ type LyricsLineSplitCandidate = {
   balance: number
 }
 
-function splitLyricsLineForWidth(text: string, availableWidth: number, measureNode: HTMLLIElement): LyricsLineSplit | null {
+function splitLyricsLineForWidth(
+  text: string,
+  availableWidth: number,
+  spec: LyricsMeasureSpec,
+  fallbackNode: HTMLLIElement,
+  ctx: CanvasRenderingContext2D | null,
+): LyricsLineSplit | null {
   const normalized = text.trim().replace(/\s+/g, ' ')
   if (!normalized || availableWidth <= 0) return null
-  if (measureLyricsText(measureNode, normalized) <= availableWidth) return null
+
+  const cacheKey = `${spec.fontKey}|${Math.round(availableWidth)}|${normalized}`
+  const cached = lyricsLineSplitCache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  if (measureLyricsText(spec, normalized, fallbackNode, ctx) <= availableWidth) {
+    return cacheLyricsSplit(cacheKey, null)
+  }
 
   const words = normalized.split(' ')
-  if (words.length < 2) return null
+  if (words.length < 2) return cacheLyricsSplit(cacheKey, null)
 
   const candidates: LyricsLineSplitCandidate[] = []
   for (let index = 1; index < words.length; index += 1) {
     const first = words.slice(0, index).join(' ')
     const second = words.slice(index).join(' ')
-    const firstWidth = measureLyricsText(measureNode, first)
-    const secondWidth = measureLyricsText(measureNode, second)
+    const firstWidth = measureLyricsText(spec, first, fallbackNode, ctx)
+    const secondWidth = measureLyricsText(spec, second, fallbackNode, ctx)
     const widest = Math.max(firstWidth, secondWidth)
     candidates.push({
       split: { first, second },
@@ -234,7 +310,7 @@ function splitLyricsLineForWidth(text: string, availableWidth: number, measureNo
       balance: Math.abs(firstWidth - secondWidth),
     })
   }
-  if (candidates.length === 0) return null
+  if (candidates.length === 0) return cacheLyricsSplit(cacheKey, null)
 
   const mostBalanced = (pool: LyricsLineSplitCandidate[]) =>
     pool.reduce((best, c) =>
@@ -245,7 +321,7 @@ function splitLyricsLineForWidth(text: string, availableWidth: number, measureNo
   // there's no slack to spend on aesthetics — take the least-overflowing,
   // most-balanced split and let the browser wrap whatever is left.
   const minOverflow = Math.min(...candidates.map(c => c.overflow))
-  if (minOverflow > 0) return mostBalanced(candidates).split
+  if (minOverflow > 0) return cacheLyricsSplit(cacheKey, mostBalanced(candidates).split)
 
   // Both rows fit. Favour the fullest first line so we actually use the width
   // available, but only while the top row doesn't outgrow the bottom one by
@@ -254,8 +330,8 @@ function splitLyricsLineForWidth(text: string, availableWidth: number, measureNo
   const fitting = candidates.filter(c => c.overflow === 0)
   const tolerance = availableWidth * LYRICS_SPLIT_BALANCE_TOLERANCE
   const relaxed = fitting.filter(c => c.firstWidth - c.secondWidth <= tolerance)
-  if (relaxed.length === 0) return mostBalanced(fitting).split
-  return relaxed.reduce((best, c) => (c.firstWidth > best.firstWidth ? c : best)).split
+  if (relaxed.length === 0) return cacheLyricsSplit(cacheKey, mostBalanced(fitting).split)
+  return cacheLyricsSplit(cacheKey, relaxed.reduce((best, c) => (c.firstWidth > best.firstWidth ? c : best)).split)
 }
 
 function lyricsLineAvailableWidth(listNode: HTMLOListElement): number {
@@ -307,8 +383,6 @@ function LyricsPanelContent({
   const busy = useLyricsStore(s => s.busy)
   const searching = useLyricsStore(s => s.searching)
   const currentTrack = usePlaybackStore(s => s.currentTrack)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const playbackStatus = usePlaybackStore(s => s.status)
   const globalOffsetMs = useTweakStore(s => s.tweak.lyricsGlobalOffsetMs)
 
   const [dragOver, setDragOver] = useState(false)
@@ -333,22 +407,38 @@ function LyricsPanelContent({
   const syncedWindow: SyncedWindow = variant === 'side' && focusedFlow ? 'flow' : windowForVariant(variant)
   const animatedLyricsWindow = syncedWindow === 'flow' || syncedWindow === 'preview'
   const compactHeader = showInlineHeader && (variant === 'inline' || variant === 'current')
-  const visualLeadSec = animatedLyricsWindow && playbackStatus === 'playing'
-    ? LYRICS_FLOW_LEAD_MS / 1000
-    : 0
   const totalOffsetMs = parsed
     ? Math.round(parsed.meta.offsetSec * 1000) + clampLyricsOffsetMs(globalOffsetMs)
     : clampLyricsOffsetMs(globalOffsetMs)
-  const displayLyricsTimeSec = parsed
-    ? positionSec + visualLeadSec - (totalOffsetMs / 1000)
-    : positionSec
-  const displayLineIndex = parsed ? findCurrentLineIndex(parsed.lines, displayLyricsTimeSec) : currentLineIndex
-  const waitRange = parsed ? activeWaitRange(parsed.lines, displayLyricsTimeSec, displayLineIndex) : null
   const hasTrack = currentTrack?.dbId != null
   const isCloudTrack = currentTrack?.provider === 'onedrive'
   const hasLyrics = status === 'found_synced' || status === 'found_plain' || status === 'low_confidence'
   const showSynced = !!parsed && (status === 'found_synced' || status === 'low_confidence')
   const showPlain = !showSynced && !!plainLines && (status === 'found_plain' || status === 'low_confidence')
+
+  // Derive only the active line index and intro-wait boolean from playbackStore
+  // so 4 Hz positionSec ticks do NOT re-render the lyrics list while the active
+  // line stays unchanged (and never re-render plain/empty lyrics).
+  const displayLineIndex = usePlaybackStore(s => {
+    if (!showSynced || !parsed) return currentLineIndex
+    const leadSec = animatedLyricsWindow && s.status === 'playing' ? LYRICS_FLOW_LEAD_MS / 1000 : 0
+    const displayTimeSec = s.positionSec + leadSec - (totalOffsetMs / 1000)
+    return findCurrentLineIndex(parsed.lines, displayTimeSec)
+  })
+  const hasIntroWait = usePlaybackStore(s => {
+    if (!showSynced || !parsed) return false
+    const leadSec = animatedLyricsWindow && s.status === 'playing' ? LYRICS_FLOW_LEAD_MS / 1000 : 0
+    const displayTimeSec = s.positionSec + leadSec - (totalOffsetMs / 1000)
+    const idx = findCurrentLineIndex(parsed.lines, displayTimeSec)
+    return activeWaitRange(parsed.lines, displayTimeSec, idx) != null
+  })
+  const waitRange = useMemo<LyricsWaitRange | null>(() => {
+    if (!hasIntroWait || !parsed?.lines[0]) return null
+    return { key: 'start', startSec: 0, endSec: parsed.lines[0].timeSec }
+  }, [hasIntroWait, parsed])
+  const displayLineIndexRef = useRef(displayLineIndex)
+  displayLineIndexRef.current = displayLineIndex
+
   // The intro wait bar visually occupies the "active verse" slot, so when it's
   // visible we render one fewer upcoming line to keep the total count constant.
   // The preview window shows a single upcoming line unless the host asks for
@@ -356,9 +446,11 @@ function LyricsPanelContent({
   // instead of the flow default (which would otherwise expand to 28).
   const baseLinesAfter = syncedWindow === 'preview' ? (focusLinesAfter ?? 1) : (focusLinesAfter ?? FLOW_LINES_AFTER)
   const effectiveLinesAfter = waitRange != null ? Math.max(0, baseLinesAfter - 1) : baseLinesAfter
+  const visibleWindowIndex = syncedWindow === 'all' ? 0 : displayLineIndex
+  const visibleWindowLinesAfter = syncedWindow === 'all' ? 0 : effectiveLinesAfter
   const visibleLines = useMemo(
-    () => showSynced && parsed ? visibleSyncedLines(parsed.lines, displayLineIndex, syncedWindow, effectiveLinesAfter) : [],
-    [displayLineIndex, effectiveLinesAfter, parsed, showSynced, syncedWindow],
+    () => showSynced && parsed ? visibleSyncedLines(parsed.lines, visibleWindowIndex, syncedWindow, visibleWindowLinesAfter) : [],
+    [visibleWindowIndex, visibleWindowLinesAfter, parsed, showSynced, syncedWindow],
   )
   // When the active verse is the very first line (or we're still on the intro
   // wait bar) there is no "previous" line to fill the slot above it. In the
@@ -399,6 +491,7 @@ function LyricsPanelContent({
       node.style.transition = FLOW_INSTANT_VISUAL_TRANSITION
       node.style.transform = ''
       node.style.opacity = ''
+      node.style.willChange = ''
       node.style.removeProperty('--lyr-flow-delay')
       node.style.removeProperty('--lyr-flow-duration')
       flowCleanupTimersRef.current.push(window.setTimeout(() => {
@@ -438,40 +531,63 @@ function LyricsPanelContent({
     scrollTarget.scrollIntoView({ block: 'start', behavior: reducedMotionRef.current ? 'auto' : 'smooth' })
   }, [displayLineIndex, syncedWindow])
 
-  useLayoutEffect(() => {
+  // Detect seek discontinuities imperatively via store subscription so normal
+  // 4 Hz playhead ticks never trigger React re-renders.
+  useEffect(() => {
     if (!animatedLyricsWindow) {
       playheadSnapshotRef.current = null
       pendingFlowResetRef.current = false
       return
     }
 
-    const activeIndex = displayLineIndex >= 0 ? displayLineIndex : 0
     const trackId = currentTrack?.dbId ?? null
-    const previous = playheadSnapshotRef.current
-    const sameSource = previous?.trackId === trackId && previous.parsed === parsed
-    const timeJump = previous ? Math.abs(positionSec - previous.positionSec) : 0
-    const lineJump = previous ? Math.abs(activeIndex - previous.activeIndex) : 0
-    const offsetJump = previous ? Math.abs(totalOffsetMs - previous.totalOffsetMs) : 0
-    const offsetChangedLine = offsetJump >= FLOW_OFFSET_JUMP_MS && previous?.activeIndex !== activeIndex
-    const hasDiscontinuity = !!previous && (!sameSource || timeJump > FLOW_SEEK_TIME_JUMP_SEC || lineJump > FLOW_SEEK_LINE_JUMP || offsetChangedLine)
-
-    if (hasDiscontinuity) {
-      clearFlowAnimationTimers()
-      resetFlowNodeMotion(flowLineRefs.current.values())
-      pendingFlowResetRef.current = true
-      previousFlowSnapshotRef.current = {
-        trackId,
-        parsed,
-        positionSec,
-        displayTimeSec: displayLyricsTimeSec,
-        totalOffsetMs,
-        activeIndex,
-        tops: captureFlowTops(),
-      }
+    const initialPosition = usePlaybackStore.getState().positionSec
+    playheadSnapshotRef.current = {
+      trackId,
+      parsed,
+      positionSec: initialPosition,
+      totalOffsetMs,
+      activeIndex: displayLineIndexRef.current >= 0 ? displayLineIndexRef.current : 0,
     }
 
-    playheadSnapshotRef.current = { trackId, parsed, positionSec, totalOffsetMs, activeIndex }
-  }, [animatedLyricsWindow, currentTrack?.dbId, displayLineIndex, displayLyricsTimeSec, parsed, positionSec, totalOffsetMs])
+    return usePlaybackStore.subscribe((state, prev) => {
+      if (state.positionSec === prev.positionSec) return
+      const activeIndex = displayLineIndexRef.current >= 0 ? displayLineIndexRef.current : 0
+      const previous = playheadSnapshotRef.current
+      const sameSource = previous?.trackId === trackId && previous.parsed === parsed
+      const timeJump = previous ? Math.abs(state.positionSec - previous.positionSec) : 0
+      const lineJump = previous ? Math.abs(activeIndex - previous.activeIndex) : 0
+      const offsetJump = previous ? Math.abs(totalOffsetMs - previous.totalOffsetMs) : 0
+      const offsetChangedLine = offsetJump >= FLOW_OFFSET_JUMP_MS && previous?.activeIndex !== activeIndex
+      const hasDiscontinuity = !!previous && (
+        !sameSource
+        || timeJump > FLOW_SEEK_TIME_JUMP_SEC
+        || lineJump > FLOW_SEEK_LINE_JUMP
+        || offsetChangedLine
+      )
+
+      if (hasDiscontinuity) {
+        clearFlowAnimationTimers()
+        resetFlowNodeMotion(flowLineRefs.current.values())
+        pendingFlowResetRef.current = true
+        previousFlowSnapshotRef.current = {
+          trackId,
+          parsed,
+          totalOffsetMs,
+          activeIndex,
+          tops: captureFlowTops(),
+        }
+      }
+
+      playheadSnapshotRef.current = {
+        trackId,
+        parsed,
+        positionSec: state.positionSec,
+        totalOffsetMs,
+        activeIndex,
+      }
+    })
+  }, [animatedLyricsWindow, currentTrack?.dbId, parsed, totalOffsetMs])
 
   useLayoutEffect(() => {
     if (!animatedLyricsWindow || !flowListRef.current) {
@@ -488,8 +604,6 @@ function LyricsPanelContent({
     const nextSnapshot: LyricsFlowSnapshot = {
       trackId,
       parsed,
-      positionSec,
-      displayTimeSec: displayLyricsTimeSec,
       totalOffsetMs,
       activeIndex,
       tops: nextTops,
@@ -523,6 +637,7 @@ function LyricsPanelContent({
 
       if (previousTop == null) {
         const delay = flowChainDelayMs(visibleChainMeta, index, direction)
+        node.style.willChange = 'transform, opacity'
         node.style.transition = FLOW_INSTANT_VISUAL_TRANSITION
         node.style.opacity = '0'
         // Side relative to the anchor decides which way a freshly inserted
@@ -544,6 +659,7 @@ function LyricsPanelContent({
       if (Math.abs(deltaY) < 0.5) continue
 
       const delay = flowChainDelayMs(visibleChainMeta, index, direction)
+      node.style.willChange = 'transform, opacity'
       node.style.transition = FLOW_INSTANT_VISUAL_TRANSITION
       node.style.transform = `translate3d(0, ${deltaY}px, 0)`
       node.style.setProperty('--lyr-flow-delay', `${delay}ms`)
@@ -564,6 +680,7 @@ function LyricsPanelContent({
           const cleanupDelay = Number.parseFloat(node.style.getPropertyValue('--lyr-flow-delay')) || 0
           flowCleanupTimersRef.current.push(window.setTimeout(() => {
             node.style.transition = ''
+            node.style.willChange = ''
           }, cleanupDelay + cleanupDuration + 40))
         }
       })
@@ -571,7 +688,7 @@ function LyricsPanelContent({
 
     previousFlowSnapshotRef.current = nextSnapshot
     pendingFlowResetRef.current = false
-  }, [displayLineIndex, animatedLyricsWindow, syncedWindow, parsed, currentTrack?.dbId, visibleChainMeta])
+  }, [displayLineIndex, animatedLyricsWindow, syncedWindow, parsed, currentTrack?.dbId, totalOffsetMs, visibleChainMeta])
 
   const trackOffsetMs = parsed ? Math.round(parsed.meta.offsetSec * 1000) : 0
   const effectiveOffsetMs = totalOffsetMs
@@ -606,16 +723,42 @@ function LyricsPanelContent({
     if (!listNode || !measureNode) return
 
     const availableWidth = lyricsLineAvailableWidth(listNode)
-    const next = new Map<number, LyricsLineSplit>()
+    const spec = readLyricsMeasureSpec(measureNode)
+    const fullSongKey = `${spec.fontKey}|${Math.round(availableWidth)}`
 
+    if (syncedWindow === 'all') {
+      const cachedSongSplits = fullSongSplitCache.get(parsed)?.get(fullSongKey)
+      if (cachedSongSplits) {
+        setLineSplits(current => (splitMapsEqual(current, cachedSongSplits) ? current : cachedSongSplits))
+        return
+      }
+    }
+
+    const ctx = getLyricsMeasureContext()
+    if (ctx) ctx.font = spec.font
+
+    const next = new Map<number, LyricsLineSplit>()
     for (const { line, index } of visibleLines) {
       if (!line.text) continue
-      const split = splitLyricsLineForWidth(line.text, availableWidth, measureNode)
+      const split = splitLyricsLineForWidth(line.text, availableWidth, spec, measureNode, ctx)
       if (split) next.set(index, split)
     }
 
+    if (syncedWindow === 'all') {
+      let perParsed = fullSongSplitCache.get(parsed)
+      if (!perParsed) {
+        perParsed = new Map()
+        fullSongSplitCache.set(parsed, perParsed)
+      }
+      if (perParsed.size >= 8) {
+        const oldest = perParsed.keys().next().value
+        if (oldest !== undefined) perParsed.delete(oldest)
+      }
+      perParsed.set(fullSongKey, next)
+    }
+
     setLineSplits(current => (splitMapsEqual(current, next) ? current : next))
-  }, [currentTrack?.dbId, displayLineIndex, measureTick, parsed, reserveActiveLineLayout, showSynced, syncedWindow, variant, visibleLines])
+  }, [currentTrack?.dbId, measureTick, parsed, reserveActiveLineLayout, showSynced, syncedWindow, variant, visibleLines])
 
   useEffect(() => {
     const node = syncedListRef.current
@@ -660,16 +803,12 @@ function LyricsPanelContent({
   }
 
   const renderWaitLine = (range: LyricsWaitRange) => (
-    <li
+    <LyricsIntroWaitLine
       key={`wait-${range.key}`}
-      className={`lyr-line-wait${animatedLyricsWindow ? ' lyr-flow-line' : ''}`}
-      style={waitLineStyle(range, displayLyricsTimeSec)}
-      aria-hidden="true"
-    >
-      <span className="lyr-wait-track">
-        <span className="lyr-wait-fill" />
-      </span>
-    </li>
+      range={range}
+      totalOffsetMs={totalOffsetMs}
+      animated={animatedLyricsWindow}
+    />
   )
 
   const renderCompactHeader = () => {
@@ -932,6 +1071,33 @@ function LyricsPanelContent({
         />
       )}
     </div>
+  )
+}
+
+function LyricsIntroWaitLine({
+  range,
+  totalOffsetMs,
+  animated,
+}: {
+  range: LyricsWaitRange
+  totalOffsetMs: number
+  animated: boolean
+}) {
+  const positionSec = usePlaybackStore(s => s.positionSec)
+  const playbackStatus = usePlaybackStore(s => s.status)
+  const visualLeadSec = animated && playbackStatus === 'playing' ? LYRICS_FLOW_LEAD_MS / 1000 : 0
+  const displayLyricsTimeSec = positionSec + visualLeadSec - (totalOffsetMs / 1000)
+
+  return (
+    <li
+      className={`lyr-line-wait${animated ? ' lyr-flow-line' : ''}`}
+      style={waitLineStyle(range, displayLyricsTimeSec)}
+      aria-hidden="true"
+    >
+      <span className="lyr-wait-track">
+        <span className="lyr-wait-fill" />
+      </span>
+    </li>
   )
 }
 

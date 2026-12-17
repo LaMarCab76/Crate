@@ -14,30 +14,73 @@ function trimCache<K, V>(cache: Map<K, V>): void {
   if (first !== undefined) cache.delete(first)
 }
 
-function loadSamples(src: string): Promise<Uint8ClampedArray | null> {
-  const cached = sampleCache.get(src)
-  if (cached) return cached
+let sharedDocument: Document | null = null
+let sharedCtx: CanvasRenderingContext2D | null = null
 
-  const p = new Promise<Uint8ClampedArray | null>(resolve => {
+function getSampleContext(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null
+  if (sharedCtx && sharedDocument === document) return sharedCtx
+  const canvas = document.createElement('canvas')
+  canvas.width = SAMPLE_SIZE
+  canvas.height = SAMPLE_SIZE
+  sharedDocument = document
+  sharedCtx = canvas.getContext('2d', { willReadFrequently: true })
+  return sharedCtx
+}
+
+function readSourcePixels(source: CanvasImageSource): Uint8ClampedArray | null {
+  const ctx = getSampleContext()
+  if (!ctx) return null
+  try {
+    ctx.clearRect(0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
+    ctx.drawImage(source, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
+    return ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data
+  } catch {
+    return null
+  }
+}
+
+function loadSamplesViaImage(src: string): Promise<Uint8ClampedArray | null> {
+  if (typeof Image !== 'function') return Promise.resolve(null)
+  return new Promise<Uint8ClampedArray | null>(resolve => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = SAMPLE_SIZE
-      canvas.height = SAMPLE_SIZE
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })
-      if (!ctx) { resolve(null); return }
-      try {
-        ctx.drawImage(img, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
-        resolve(ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data)
-      } catch {
-        resolve(null)
-      }
+      resolve(readSourcePixels(img))
     }
     img.onerror = () => resolve(null)
     img.src = src
   })
+}
 
+async function decodeSamples(src: string): Promise<Uint8ClampedArray | null> {
+  if (typeof fetch === 'function' && typeof createImageBitmap === 'function') {
+    try {
+      const response = await fetch(src)
+      if (!response.ok) return null
+      const blob = await response.blob()
+      const bitmap = await createImageBitmap(blob, {
+        resizeWidth: SAMPLE_SIZE,
+        resizeHeight: SAMPLE_SIZE,
+      })
+      try {
+        return readSourcePixels(bitmap)
+      } finally {
+        bitmap.close?.()
+      }
+    } catch {
+      // Fall back to HTMLImageElement when fetch/createImageBitmap is
+      // unsupported or cannot decode the source format.
+    }
+  }
+  return loadSamplesViaImage(src)
+}
+
+function loadSamples(src: string): Promise<Uint8ClampedArray | null> {
+  const cached = sampleCache.get(src)
+  if (cached) return cached
+
+  const p = decodeSamples(src)
   sampleCache.set(src, p)
   trimCache(sampleCache)
   return p

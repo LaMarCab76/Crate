@@ -13,3 +13,9 @@ test('only the app startup pass opts duplicate progress into activity notificati
   assert.match(runtimeSource, /queuedActivityOrigin\s*=\s*'background'/)
   assert.match(runtimeSource, /activityOrigin:\s*this\.activeActivityOrigin/)
 })
+
+test('runtime uses lightweight folder lookup and throttled progress broadcasts', () => {
+  assert.match(runtimeSource, /listEligibleFolderIds\(\)/)
+  assert.doesNotMatch(runtimeSource, /listEligibleTracks\(\)/)
+  assert.match(runtimeSource, /createThrottledBroadcaster/)
+})

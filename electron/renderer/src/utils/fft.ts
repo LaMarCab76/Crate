@@ -6,15 +6,16 @@
 import type { FftMode } from '@shared/types/ipc-contract'
 import { EQ_BAND_COUNT } from '@shared/constants/equalizer'
 
+export type FftBins = Float32Array | number[]
 type FftSubscriptionMode = Exclude<FftMode, 'off' | 'screen'>
-type Listener = (bins: number[]) => void
+type Listener = (bins: FftBins) => void
 type Subscription = {
   cb?: Listener
   mode: FftSubscriptionMode
 }
 
-let latest: number[] = new Array(64).fill(0)
-const flatline: number[] = new Array(64).fill(0)
+let latest: FftBins = new Float32Array(64)
+const flatline: Float32Array = new Float32Array(64)
 const subscriptions = new Set<Subscription>()
 let appliedMode: FftMode = 'off'
 
@@ -52,11 +53,11 @@ export function subscribeFftDemand(mode: FftSubscriptionMode): () => void {
   }
 }
 
-export function getLatestFft(): number[] {
+export function getLatestFft(): FftBins {
   return latest
 }
 
-function publish(bins: number[]): void {
+function publish(bins: FftBins): void {
   for (const sub of subscriptions) {
     if (!sub.cb) continue
     try { sub.cb(bins) } catch { /* ignore */ }

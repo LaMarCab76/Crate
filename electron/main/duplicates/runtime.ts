@@ -1,7 +1,8 @@
-import type { DuplicateSummary } from '@shared/types/duplicates'
+import type { DuplicateAnalysisProgress, DuplicateSummary } from '@shared/types/duplicates'
 import { getDatabase } from '../db/database'
 import { getRepos } from '../db/repositories/index'
 import { broadcast, onMainEvent } from '../ipc/events'
+import { createThrottledBroadcaster } from '../ipc/throttle'
 import { getLocalFileAccessService } from '../security/localFileAccessRuntime'
 import { getDuplicateDecisionPortableService } from './DuplicateDecisionPortableService'
 import {
@@ -19,6 +20,7 @@ import {
 } from './activityOrigin'
 
 const SCHEDULE_DELAY_MS = 750
+const PROGRESS_THROTTLE_MS = 100
 
 interface LibraryChangedPayload {
   reason?: string
@@ -65,6 +67,11 @@ export class DuplicateRuntime {
   private running: Promise<void> | null = null
   private disposed = false
   private activeController: AbortController | null = null
+  private readonly progressBroadcaster = createThrottledBroadcaster(PROGRESS_THROTTLE_MS)
+  private lastProgressPhase: DuplicateAnalysisProgress['phase'] | null = null
+  private lastProgressSentAt = 0
+  private pendingProgress: (DuplicateAnalysisProgress & { activityOrigin: DuplicateActivityOrigin }) | null = null
+  private pendingProgressTimer: NodeJS.Timeout | null = null
   private readonly unsubscribeProgress: () => void
   private readonly unsubscribeLibrary: () => void
 
@@ -82,10 +89,7 @@ export class DuplicateRuntime {
       },
     )
     this.unsubscribeProgress = this.detection.onProgress(progress => {
-      broadcast('duplicates:progress', {
-        ...progress,
-        activityOrigin: this.activeActivityOrigin,
-      })
+      this.emitProgress(progress)
     })
     this.unsubscribeLibrary = onMainEvent('library:changed', raw => {
       const payload = raw && typeof raw === 'object' ? raw as LibraryChangedPayload : {}
@@ -98,6 +102,48 @@ export class DuplicateRuntime {
         this.scheduleAll()
       }
     })
+  }
+
+  private clearPendingProgress(): void {
+    if (this.pendingProgressTimer) {
+      clearTimeout(this.pendingProgressTimer)
+      this.pendingProgressTimer = null
+    }
+    this.pendingProgress = null
+  }
+
+  private emitProgress(progress: DuplicateAnalysisProgress): void {
+    const payload = {
+      ...progress,
+      activityOrigin: this.activeActivityOrigin,
+    }
+    const isTerminal = progress.phase === 'complete' || progress.phase === 'error'
+    const isPhaseTransition = progress.phase !== this.lastProgressPhase
+    const isPhaseEnd = progress.total > 0 && progress.completed >= progress.total
+    const force = isTerminal || isPhaseTransition || isPhaseEnd
+    const now = Date.now()
+    if (force || now - this.lastProgressSentAt >= PROGRESS_THROTTLE_MS) {
+      this.clearPendingProgress()
+      this.lastProgressPhase = isTerminal ? null : progress.phase
+      this.lastProgressSentAt = now
+      this.progressBroadcaster.emit('duplicates:progress', true, payload)
+      if (isTerminal) this.progressBroadcaster.reset('duplicates:progress')
+      return
+    }
+    this.pendingProgress = payload
+    if (!this.pendingProgressTimer) {
+      const remaining = Math.max(1, PROGRESS_THROTTLE_MS - (now - this.lastProgressSentAt))
+      this.pendingProgressTimer = setTimeout(() => {
+        this.pendingProgressTimer = null
+        const pending = this.pendingProgress
+        this.pendingProgress = null
+        if (!pending || this.disposed) return
+        this.lastProgressPhase = pending.phase
+        this.lastProgressSentAt = Date.now()
+        this.progressBroadcaster.emit('duplicates:progress', true, pending)
+      }, remaining)
+      this.pendingProgressTimer.unref?.()
+    }
   }
 
   summary(): DuplicateSummary {
@@ -170,9 +216,9 @@ export class DuplicateRuntime {
 
         const portable = getDuplicateDecisionPortableService()
         const foldersToImport = all
-          ? this.repo.listEligibleTracks().map(track => track.folderId)
-          : folderIds
-        for (const folderId of new Set(foldersToImport)) {
+          ? this.repo.listEligibleFolderIds()
+          : [...new Set(folderIds)]
+        for (const folderId of foldersToImport) {
           try { await portable.importForFolder(folderId) } catch (error) {
             console.warn(`[duplicates] portable decisions for folder ${folderId} could not be imported:`, error)
           }
@@ -200,7 +246,7 @@ export class DuplicateRuntime {
           // already-cached candidates immediately (no second app launch).
           if (result.fingerprintsCreated > 0) {
             let importedPortableDecision = false
-            for (const folderId of new Set(foldersToImport)) {
+            for (const folderId of foldersToImport) {
               try {
                 importedPortableDecision = await portable.importForFolder(folderId) === 'imported'
                   || importedPortableDecision
@@ -247,6 +293,8 @@ export class DuplicateRuntime {
     this.activeController?.abort()
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
+    this.clearPendingProgress()
+    this.progressBroadcaster.reset('duplicates:progress')
     this.unsubscribeProgress()
     this.unsubscribeLibrary()
     if (this.running) await this.running

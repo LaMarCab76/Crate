@@ -18,6 +18,15 @@ export interface UiGenre {
   name: string
 }
 
+export type TrackWithTs = Track & { addedTs?: number }
+export type AlbumWithTs = Album & { addedTs?: number; dbId?: number }
+
+export function parseAddedTs(value: string | null | undefined): number {
+  if (!value) return 0
+  const ts = Date.parse(value)
+  return Number.isNaN(ts) ? 0 : ts
+}
+
 const PATTERNS: Pattern[] = ['circles', 'sun', 'rays', 'grid', 'wave', 'stripes', 'rings', 'half', 'diag', 'lines']
 
 // Deterministic palette + pattern from any seed — keeps procedural artwork
@@ -37,23 +46,71 @@ function toAlbumId(albumId: string): number {
 }
 
 function latestTrackAdded(album: Album): number {
-  return album.tracks.reduce((max, track) => {
-    if (!track.added) return max
-    const ts = Date.parse(track.added)
-    if (Number.isNaN(ts)) return max
-    return Math.max(max, ts)
-  }, Number.MIN_SAFE_INTEGER)
+  let max = Number.MIN_SAFE_INTEGER
+  for (const track of album.tracks) {
+    if (!track.added) continue
+    const cached = (track as TrackWithTs).addedTs
+    const ts = typeof cached === 'number' && Number.isFinite(cached) ? cached : Date.parse(track.added)
+    if (!Number.isNaN(ts) && ts > max) max = ts
+  }
+  return max
 }
 
-function sortAlbumsByFreshness(a: Album, b: Album): number {
-  const yearDiff = b.year - a.year
-  if (yearDiff !== 0) return yearDiff
+export function sortAlbumsByFreshness(albums: readonly Album[]): Album[] {
+  if (albums.length <= 1) return [...albums]
+  const decorated = albums.map(album => ({
+    album,
+    latestTrackTs: latestTrackAdded(album),
+    albumId: toAlbumId(album.id),
+  }))
+  decorated.sort((a, b) => {
+    const yearDiff = b.album.year - a.album.year
+    if (yearDiff !== 0) return yearDiff
+    if (a.latestTrackTs !== b.latestTrackTs) return b.latestTrackTs - a.latestTrackTs
+    return b.albumId - a.albumId
+  })
+  return decorated.map(entry => entry.album)
+}
 
-  const aTrackTs = latestTrackAdded(a)
-  const bTrackTs = latestTrackAdded(b)
-  if (aTrackTs !== bTrackTs) return bTrackTs - aTrackTs
-
-  return toAlbumId(b.id) - toAlbumId(a.id)
+function pickFreshestAlbumArtwork(albums: readonly Album[]): string | undefined {
+  let bestAlbum: Album | null = null
+  let bestTrackTs: number | null = null
+  let bestAlbumId: number | null = null
+  for (const album of albums) {
+    if (!album.artworkPath) continue
+    if (!bestAlbum) {
+      bestAlbum = album
+      bestTrackTs = null
+      bestAlbumId = null
+      continue
+    }
+    if (album.year !== bestAlbum.year) {
+      if (album.year > bestAlbum.year) {
+        bestAlbum = album
+        bestTrackTs = null
+        bestAlbumId = null
+      }
+      continue
+    }
+    if (bestTrackTs === null) bestTrackTs = latestTrackAdded(bestAlbum)
+    const trackTs = latestTrackAdded(album)
+    if (trackTs !== bestTrackTs) {
+      if (trackTs > bestTrackTs) {
+        bestAlbum = album
+        bestTrackTs = trackTs
+        bestAlbumId = null
+      }
+      continue
+    }
+    if (bestAlbumId === null) bestAlbumId = toAlbumId(bestAlbum.id)
+    const albumId = toAlbumId(album.id)
+    if (albumId > bestAlbumId) {
+      bestAlbum = album
+      bestTrackTs = trackTs
+      bestAlbumId = albumId
+    }
+  }
+  return bestAlbum?.artworkPath
 }
 function patternFor(seed: number): Pattern {
   return PATTERNS[seed % PATTERNS.length]
@@ -107,7 +164,8 @@ function inferFormat(t: DbTrack): Track['fmt'] {
 }
 
 export function dbToUiTrack(t: DbTrack): Track {
-  return {
+  const addedTs = parseAddedTs(t.date_added)
+  const track: TrackWithTs = {
     id: `t${t.id}`,
     dbId: t.id,
     folderId: t.folder_id,
@@ -124,7 +182,7 @@ export function dbToUiTrack(t: DbTrack): Track {
     artistId: t.artist_id != null ? `ar${t.artist_id}` : `ar-${t.artist}`,
     albumArtist: t.album_artist,
     composer: t.composer,
-    year: parseInt(t.year || `${new Date(t.date_added).getFullYear()}`, 10) || 0,
+    year: parseInt(t.year || `${new Date(addedTs || t.date_added).getFullYear()}`, 10) || 0,
     genre: t.genre,
     no: t.track_number ?? 0,
     totalTracks: t.total_tracks,
@@ -132,6 +190,7 @@ export function dbToUiTrack(t: DbTrack): Track {
     totalDiscs: t.total_discs,
     compilation: t.compilation === 1,
     added: t.date_added,
+    addedTs,
     dateModified: t.date_modified,
     loved: t.is_favorite === 1,
     fileSize: t.file_size,
@@ -146,6 +205,7 @@ export function dbToUiTrack(t: DbTrack): Track {
     artworkPath: t.artwork_path ?? undefined,
     provider: t.provider,
   }
+  return track
 }
 
 export function dbToUiAlbum(a: DbAlbum, tracks: Track[] = []): Album {
@@ -153,12 +213,14 @@ export function dbToUiAlbum(a: DbAlbum, tracks: Track[] = []): Album {
   // Prefer the album's own artwork_path, but fall back to the first track's
   // artwork — embedded covers are usually identical across an album anyway.
   const firstTrackArt = tracks.find(t => t.artworkPath)?.artworkPath
-  return {
+  const album: AlbumWithTs = {
     id: `a${a.id}`,
+    dbId: a.id,
     title: a.title,
     artist: a.album_artist ?? '',
     year: parseInt(a.year ?? '0', 10) || 0,
     added: a.date_added,
+    addedTs: parseAddedTs(a.date_added),
     seed,
     palette: palette(seed),
     pattern: patternFor(seed),
@@ -167,11 +229,11 @@ export function dbToUiAlbum(a: DbAlbum, tracks: Track[] = []): Album {
     favorite: a.is_favorite === 1,
     artworkPath: a.artwork_path ?? firstTrackArt,
   }
+  return album
 }
 
 export function dbToUiArtist(ar: DbArtist, albums: Album[] = []): Artist {
-  const sorted = [...albums].sort(sortAlbumsByFreshness)
-  const latestArt = sorted.find(a => a.artworkPath)?.artworkPath
+  const latestArt = ar.artwork_path ? undefined : pickFreshestAlbumArtwork(albums)
   const seed = ar.id || 1
   return {
     id: `ar${ar.id}`,

@@ -15,12 +15,17 @@ import type { DuplicateTrackFacts } from './domain.ts'
 import {
   compareFingerprints,
   compareFingerprintsCooperative,
+  decodeFingerprintFrames,
   sourceSignature,
   type AudioFingerprint,
   type FingerprintProvider,
   type FingerprintSource,
 } from './fingerprint.ts'
-import { DuplicateRepository } from './DuplicateRepository.ts'
+import {
+  DuplicateRepository,
+  type DuplicateIdentity,
+  type ReusableFingerprintRecord,
+} from './DuplicateRepository.ts'
 import { recommendDuplicateKeeper } from './recommendation.ts'
 
 export interface DuplicateMetadataEnrichment {
@@ -63,10 +68,13 @@ export interface DuplicateDetectionRunOptions {
 }
 
 export const DUPLICATE_COMPARISON_YIELD_BUDGET_MS = 12
+export const DUPLICATE_FINGERPRINT_CONCURRENCY = 3
 
 export interface DuplicateDetectionServiceOptions {
   /** Maximum synchronous comparison slice before yielding the main loop. */
   comparisonYieldBudgetMs?: number
+  /** Maximum concurrent uncached track fingerprint tasks. */
+  fingerprintConcurrency?: number
   /** Test seam; production uses setImmediate to let Electron service IPC/audio. */
   yieldToEventLoop?: () => Promise<void>
   now?: () => number
@@ -104,8 +112,48 @@ export class DuplicateAnalysisUnavailableError extends Error {
 }
 
 interface LoadedFingerprint {
-  fingerprint: AudioFingerprint
   digest: string
+  identity: DuplicateIdentity
+  getFingerprint(): AudioFingerprint
+}
+
+function lazyLoadedFingerprint(
+  record: ReusableFingerprintRecord,
+  identity: DuplicateIdentity,
+): LoadedFingerprint {
+  let raw: ReusableFingerprintRecord | null = record
+  let decoded: AudioFingerprint | null = null
+  return {
+    digest: record.fingerprintDigest,
+    identity,
+    getFingerprint() {
+      if (!decoded) {
+        const current = raw!
+        decoded = {
+          algorithm: current.algorithm,
+          algorithmVersion: current.algorithmVersion,
+          framesPerSecond: current.framesPerSecond,
+          delaySeconds: current.delaySeconds,
+          durationSeconds: current.durationSeconds,
+          frames: decodeFingerprintFrames(current.fingerprintBlob),
+        }
+        raw = null
+      }
+      return decoded
+    },
+  }
+}
+
+function eagerLoadedFingerprint(
+  fingerprint: AudioFingerprint,
+  digest: string,
+  identity: DuplicateIdentity,
+): LoadedFingerprint {
+  return {
+    digest,
+    identity,
+    getFingerprint: () => fingerprint,
+  }
 }
 
 function abortError(): Error {
@@ -139,6 +187,7 @@ export class DuplicateDetectionService {
   private readonly fingerprintProvider: FingerprintProvider
   private readonly metadataEnricher?: DuplicateMetadataEnricher
   private readonly comparisonYieldBudgetMs: number
+  private readonly fingerprintConcurrency: number
   private readonly yieldToEventLoop: () => Promise<void>
   private readonly now: () => number
   private readonly preflight?: DuplicateAnalysisPreflight
@@ -161,6 +210,10 @@ export class DuplicateDetectionService {
     this.comparisonYieldBudgetMs = Number.isFinite(configuredBudget)
       ? Math.max(0, configuredBudget)
       : DUPLICATE_COMPARISON_YIELD_BUDGET_MS
+    const configuredConcurrency = options.fingerprintConcurrency ?? DUPLICATE_FINGERPRINT_CONCURRENCY
+    this.fingerprintConcurrency = Number.isFinite(configuredConcurrency)
+      ? Math.max(1, Math.floor(configuredConcurrency))
+      : DUPLICATE_FINGERPRINT_CONCURRENCY
     this.yieldToEventLoop = options.yieldToEventLoop
       ?? (() => new Promise<void>(resolve => setImmediate(resolve)))
     this.now = options.now ?? (() => performance.now())
@@ -283,35 +336,13 @@ export class DuplicateDetectionService {
     return result
   }
 
-  private async loadFingerprint(
+  private async generateFingerprint(
     track: DuplicateTrackFacts,
-    force: boolean,
+    source: FingerprintSource,
+    signature: string,
     signal?: AbortSignal,
-  ): Promise<{ loaded: LoadedFingerprint | null; reused: boolean }> {
+  ): Promise<LoadedFingerprint | null> {
     throwIfAborted(signal)
-    const source = sourceForTrack(track)
-    const signature = sourceSignature(source)
-    if (!force) {
-      const cached = this.repo.getReusableFingerprint(
-        track.id,
-        signature,
-        this.fingerprintProvider.algorithm,
-        this.fingerprintProvider.algorithmVersion,
-      )
-      if (cached?.fingerprint && cached.fingerprintDigest) {
-        this.repo.ensureIdentity(
-          track.id,
-          cached.fingerprintDigest,
-          cached.fingerprint.algorithm,
-          cached.fingerprint.algorithmVersion,
-        )
-        return {
-          loaded: { fingerprint: cached.fingerprint, digest: cached.fingerprintDigest },
-          reused: true,
-        }
-      }
-    }
-
     this.repo.beginAnalysis(source, signature, this.fingerprintProvider)
     try {
       const fingerprint = await this.fingerprintProvider.fingerprint(source, signal)
@@ -323,24 +354,18 @@ export class DuplicateDetectionService {
         throw new Error('Fingerprint provider returned an unexpected algorithm version.')
       }
       const digest = this.repo.saveAnalysis(source, signature, fingerprint)
-      this.repo.ensureIdentity(track.id, digest, fingerprint.algorithm, fingerprint.algorithmVersion)
-      return { loaded: { fingerprint, digest }, reused: false }
+      const identity = this.repo.ensureIdentity(
+        track.id,
+        digest,
+        fingerprint.algorithm,
+        fingerprint.algorithmVersion,
+      )
+      return eagerLoadedFingerprint(fingerprint, digest, identity)
     } catch (error) {
       this.repo.failAnalysis(source, signature, this.fingerprintProvider, error)
       if ((error as Error)?.name === 'AbortError') throw error
-      return { loaded: null, reused: false }
+      return null
     }
-  }
-
-  private needsFingerprint(track: DuplicateTrackFacts, force: boolean): boolean {
-    if (force) return true
-    const source = sourceForTrack(track)
-    return !this.repo.getReusableFingerprint(
-      track.id,
-      sourceSignature(source),
-      this.fingerprintProvider.algorithm,
-      this.fingerprintProvider.algorithmVersion,
-    )
   }
 
   private async enrichIfNeeded(
@@ -387,8 +412,29 @@ export class DuplicateDetectionService {
       involvedTracks.set(pair.highTrack.id, pair.highTrack)
     }
     this.currentBlocker = undefined
-    const tracksNeedingFingerprint = [...involvedTracks.values()].filter(track =>
-      this.needsFingerprint(track, options.force === true))
+    const force = options.force === true
+    const preparedSources = new Map<number, { source: FingerprintSource; signature: string }>()
+    const reusableRows = new Map<number, ReusableFingerprintRecord>()
+    const tracksNeedingFingerprint: DuplicateTrackFacts[] = []
+    for (const track of involvedTracks.values()) {
+      const source = sourceForTrack(track)
+      const signature = sourceSignature(source)
+      preparedSources.set(track.id, { source, signature })
+      if (!force) {
+        const cached = this.repo.getReusableFingerprintRaw(
+          track.id,
+          signature,
+          this.fingerprintProvider.algorithm,
+          this.fingerprintProvider.algorithmVersion,
+        )
+        if (cached) {
+          reusableRows.set(track.id, cached)
+          continue
+        }
+      }
+      tracksNeedingFingerprint.push(track)
+    }
+
     const preflightBlocker = await this.preflight?.({
       tracks: tracksNeedingFingerprint,
       signal: options.signal,
@@ -403,24 +449,80 @@ export class DuplicateDetectionService {
     let fingerprintsCreated = 0
     let fingerprintsReused = 0
     let fingerprintFailures = 0
-    let fingerprintIndex = 0
+    let fingerprintCompleted = 0
+
     for (const track of involvedTracks.values()) {
+      const cached = reusableRows.get(track.id)
+      if (!cached) continue
+      throwIfAborted(options.signal)
       this.emit({
         phase: 'fingerprinting',
-        completed: fingerprintIndex,
+        completed: fingerprintCompleted,
         total: involvedTracks.size,
         trackId: track.id,
         message: track.title,
       })
-      const result = await this.loadFingerprint(track, options.force === true, options.signal)
-      if (result.loaded) {
-        fingerprints.set(track.id, result.loaded)
-        if (result.reused) fingerprintsReused += 1
-        else fingerprintsCreated += 1
-      } else {
-        fingerprintFailures += 1
+      const identity = this.repo.ensureIdentity(
+        track.id,
+        cached.fingerprintDigest,
+        cached.algorithm,
+        cached.algorithmVersion,
+      )
+      fingerprints.set(track.id, lazyLoadedFingerprint(cached, identity))
+      fingerprintsReused += 1
+      fingerprintCompleted += 1
+    }
+
+    if (tracksNeedingFingerprint.length > 0) {
+      let nextIndex = 0
+      let abortCaught: unknown = null
+      const workerCount = Math.min(this.fingerprintConcurrency, tracksNeedingFingerprint.length)
+      const worker = async (): Promise<void> => {
+        while (true) {
+          if (abortCaught || options.signal?.aborted) {
+            if (!abortCaught) abortCaught = abortError()
+            return
+          }
+          const currentIndex = nextIndex
+          if (currentIndex >= tracksNeedingFingerprint.length) return
+          nextIndex += 1
+          const track = tracksNeedingFingerprint[currentIndex]
+          this.emit({
+            phase: 'fingerprinting',
+            completed: fingerprintCompleted,
+            total: involvedTracks.size,
+            trackId: track.id,
+            message: track.title,
+          })
+          const prepared = preparedSources.get(track.id)!
+          try {
+            const loaded = await this.generateFingerprint(
+              track,
+              prepared.source,
+              prepared.signature,
+              options.signal,
+            )
+            if (loaded) {
+              fingerprints.set(track.id, loaded)
+              fingerprintsCreated += 1
+            } else {
+              fingerprintFailures += 1
+            }
+          } catch (error) {
+            if ((error as Error)?.name === 'AbortError') {
+              abortCaught ??= error
+              return
+            }
+            throw error
+          }
+          fingerprintCompleted += 1
+        }
       }
-      fingerprintIndex += 1
+      const workers = Array.from({ length: workerCount }, () => worker())
+      const settled = await Promise.allSettled(workers)
+      if (abortCaught) throw abortCaught
+      const rejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected')
+      if (rejected) throw rejected.reason
     }
     this.emit({ phase: 'fingerprinting', completed: involvedTracks.size, total: involvedTracks.size })
 
@@ -442,8 +544,8 @@ export class DuplicateDetectionService {
       if (!lowFingerprint || !highFingerprint) continue
 
       const comparison = await compareFingerprintsCooperative(
-        lowFingerprint.fingerprint,
-        highFingerprint.fingerprint,
+        lowFingerprint.getFingerprint(),
+        highFingerprint.getFingerprint(),
         {},
         {
           budgetMs: this.comparisonYieldBudgetMs,
@@ -475,19 +577,10 @@ export class DuplicateDetectionService {
         segments: comparison.segments,
       })
       const recommendation = recommendDuplicateKeeper(enriched.left, enriched.right)
-      const lowIdentity = this.repo.ensureIdentity(
-        pair.lowTrack.id,
-        lowFingerprint.digest,
-        lowFingerprint.fingerprint.algorithm,
-        lowFingerprint.fingerprint.algorithmVersion,
+      const isDismissed = this.repo.hasMatchingKeepBothDecision(
+        lowFingerprint.identity,
+        highFingerprint.identity,
       )
-      const highIdentity = this.repo.ensureIdentity(
-        pair.highTrack.id,
-        highFingerprint.digest,
-        highFingerprint.fingerprint.algorithm,
-        highFingerprint.fingerprint.algorithmVersion,
-      )
-      const isDismissed = this.repo.hasMatchingKeepBothDecision(lowIdentity, highIdentity)
       this.repo.upsertCandidate({
         pair,
         comparison,

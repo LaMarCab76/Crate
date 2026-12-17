@@ -41,7 +41,8 @@ export class EQManager {
     bands: normalizeEqBands(null, EQ_DEFAULT_BAND_COUNT),
     bandCount: EQ_DEFAULT_BAND_COUNT,
   }
-  private frequencies: number[] = eqBandFrequencies(EQ_DEFAULT_BAND_COUNT)
+  private frequencies: Float32Array = Float32Array.from(eqBandFrequencies(EQ_DEFAULT_BAND_COUNT))
+  private applyGains: Float32Array = new Float32Array(EQ_DEFAULT_BAND_COUNT)
   private bandwidth: number = eqBandwidthForCount(EQ_DEFAULT_BAND_COUNT)
 
   constructor() {
@@ -70,7 +71,8 @@ export class EQManager {
     if (next === this.state.bandCount) return
     this.state.bands = normalizeEqBands(this.state.bands, next)
     this.state.bandCount = next
-    this.frequencies = eqBandFrequencies(next)
+    this.frequencies = Float32Array.from(eqBandFrequencies(next))
+    this.applyGains = new Float32Array(next)
     this.bandwidth = eqBandwidthForCount(next)
     this.apply()
   }
@@ -103,9 +105,11 @@ export class EQManager {
     if (index < 0 || index >= this.state.bandCount) return false
     const player = getAudioEngine().getPlayer()
     if (!player) return false
-    const bands = [...this.state.bands]
-    bands[index] = clampEqGain(gainDb)
-    this.applyTo(player, bands)
+    const count = this.state.bandCount
+    for (let i = 0; i < count; i++) {
+      this.applyGains[i] = i === index ? clampEqGain(gainDb) : clampEqGain(this.state.bands[i])
+    }
+    player.setEq(this.state.enabled, this.frequencies, this.applyGains, this.bandwidth)
     return true
   }
 
@@ -114,8 +118,12 @@ export class EQManager {
     if (player) this.applyTo(player, this.state.bands)
   }
 
-  private applyTo(player: NativePlayerHandle, bands: number[]): void {
-    player.setEq(this.state.enabled, this.frequencies, bands.map(clampEqGain), this.bandwidth)
+  private applyTo(player: NativePlayerHandle, bands: readonly number[]): void {
+    const count = this.state.bandCount
+    for (let i = 0; i < count; i++) {
+      this.applyGains[i] = clampEqGain(bands[i])
+    }
+    player.setEq(this.state.enabled, this.frequencies, this.applyGains, this.bandwidth)
   }
 }
 

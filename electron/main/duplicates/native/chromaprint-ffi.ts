@@ -31,6 +31,10 @@ export interface ChromaprintRawFingerprint {
   values: Uint32Array
 }
 
+type KoffiAsyncFunc<T extends (...args: never[]) => unknown> = T & {
+  async: (...args: [...Parameters<T>, (error: unknown, result: ReturnType<T>) => void]) => void
+}
+
 interface ChromaprintBindings {
   library: ReturnType<KoffiNamespace['load']>
   version: string
@@ -41,10 +45,40 @@ interface ChromaprintBindings {
   GetItemDuration: (context: unknown) => number
   GetDelay: (context: unknown) => number
   Start: (context: unknown, sampleRate: number, channels: number) => number
-  Feed: (context: unknown, samples: Int16Array, size: number) => number
-  Finish: (context: unknown) => number
+  Feed: KoffiAsyncFunc<(context: unknown, samples: Int16Array, size: number) => number>
+  Finish: KoffiAsyncFunc<(context: unknown) => number>
   GetRawFingerprint: (context: unknown, pointerOut: unknown[], sizeOut: number[]) => number
   Dealloc: (pointer: unknown) => void
+}
+
+function callFeedAsync(
+  fn: ChromaprintBindings['Feed'],
+  context: unknown,
+  samples: Int16Array,
+): Promise<number> {
+  // Keep both the view and its backing ArrayBuffer strongly referenced until
+  // the native worker finishes reading PCM memory.
+  const retainedBuffer = samples.buffer
+  return new Promise<number>((resolve, reject) => {
+    fn.async(context, samples, samples.length, (error, result) => {
+      void retainedBuffer
+      void samples
+      if (error) reject(error)
+      else resolve(result)
+    })
+  })
+}
+
+function callFinishAsync(
+  fn: ChromaprintBindings['Finish'],
+  context: unknown,
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    fn.async(context, (error, result) => {
+      if (error) reject(error)
+      else resolve(result)
+    })
+  })
 }
 
 export class ChromaprintNativeError extends Error {
@@ -154,6 +188,8 @@ export class ChromaprintSession {
   private readonly native: ChromaprintBindings
   private context: unknown
   private finished = false
+  private busy = false
+  private closeAfterBusy = false
 
   constructor(sampleRate: number, channels: number, algorithm = CHROMAPRINT_DEFAULT_ALGORITHM) {
     if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
@@ -172,25 +208,72 @@ export class ChromaprintSession {
     }
   }
 
-  feed(samples: Int16Array): void {
-    this.assertOpen()
+  private validateFeedInput(samples: Int16Array): boolean {
+    this.assertIdle()
     if (this.finished) throw new ChromaprintNativeError('Cannot feed a finished Chromaprint session', 'invalid_state')
     if (!(samples instanceof Int16Array)) {
       throw new ChromaprintNativeError('Chromaprint input must be signed 16-bit PCM', 'invalid_input')
     }
-    if (samples.length === 0) return
+    if (samples.length === 0) return false
     if (samples.length > 0x7fffffff) throw new ChromaprintNativeError('PCM chunk is too large', 'invalid_input')
+    return true
+  }
+
+  feed(samples: Int16Array): void {
+    if (!this.validateFeedInput(samples)) return
     if (!this.native.Feed(this.context, samples, samples.length)) {
       throw new ChromaprintNativeError('chromaprint_feed failed', 'native_failure')
     }
   }
 
+  async feedAsync(samples: Int16Array): Promise<void> {
+    if (!this.validateFeedInput(samples)) return
+    const context = this.context
+    this.busy = true
+    let ok = 0
+    try {
+      ok = await callFeedAsync(this.native.Feed, context, samples)
+    } finally {
+      this.busy = false
+      if (this.closeAfterBusy) {
+        this.closeAfterBusy = false
+        this.freeContext()
+      }
+    }
+    if (!this.context) throw new ChromaprintNativeError('Chromaprint session is closed', 'invalid_state')
+    if (!ok) throw new ChromaprintNativeError('chromaprint_feed failed', 'native_failure')
+  }
+
   finish(): ChromaprintRawFingerprint {
-    this.assertOpen()
+    this.assertIdle()
     if (this.finished) throw new ChromaprintNativeError('Chromaprint session is already finished', 'invalid_state')
     if (!this.native.Finish(this.context)) throw new ChromaprintNativeError('chromaprint_finish failed', 'native_failure')
     this.finished = true
+    return this.extractRawFingerprint()
+  }
 
+  async finishAsync(): Promise<ChromaprintRawFingerprint> {
+    this.assertIdle()
+    if (this.finished) throw new ChromaprintNativeError('Chromaprint session is already finished', 'invalid_state')
+    const context = this.context
+    this.busy = true
+    let ok = 0
+    try {
+      ok = await callFinishAsync(this.native.Finish, context)
+    } finally {
+      this.busy = false
+      if (this.closeAfterBusy) {
+        this.closeAfterBusy = false
+        this.freeContext()
+      }
+    }
+    if (!this.context) throw new ChromaprintNativeError('Chromaprint session is closed', 'invalid_state')
+    if (!ok) throw new ChromaprintNativeError('chromaprint_finish failed', 'native_failure')
+    this.finished = true
+    return this.extractRawFingerprint()
+  }
+
+  private extractRawFingerprint(): ChromaprintRawFingerprint {
     const pointerOut: unknown[] = [null]
     const sizeOut = [0]
     if (!this.native.GetRawFingerprint(this.context, pointerOut, sizeOut) || !pointerOut[0]) {
@@ -202,13 +285,18 @@ export class ChromaprintSession {
       throw new ChromaprintNativeError(`Chromaprint returned an invalid fingerprint size: ${size}`, 'native_failure')
     }
     try {
-      const decoded = koffi.decode(pointerOut[0], 'uint32_t', size) as number[]
+      const decoded = size === 0
+        ? new Uint32Array(0)
+        : koffi.decode(pointerOut[0], 'uint32_t', size)
+      const values = decoded instanceof Uint32Array
+        ? decoded
+        : Uint32Array.from(decoded as number[], (value) => value >>> 0)
       return {
         algorithm: this.native.GetAlgorithm(this.context),
         sampleRate: this.native.GetSampleRate(this.context),
         itemDurationSamples: this.native.GetItemDuration(this.context),
         delaySamples: this.native.GetDelay(this.context),
-        values: Uint32Array.from(decoded, (value) => value >>> 0),
+        values,
       }
     } finally {
       this.native.Dealloc(pointerOut[0])
@@ -217,12 +305,25 @@ export class ChromaprintSession {
 
   close(): void {
     if (!this.context) return
-    this.native.Free(this.context)
-    this.context = null
+    if (this.busy) {
+      this.closeAfterBusy = true
+      return
+    }
+    this.freeContext()
   }
 
-  private assertOpen(): void {
+  private freeContext(): void {
+    if (!this.context) return
+    const context = this.context
+    this.context = null
+    this.native.Free(context)
+  }
+
+  private assertIdle(): void {
     if (!this.context) throw new ChromaprintNativeError('Chromaprint session is closed', 'invalid_state')
+    if (this.busy) {
+      throw new ChromaprintNativeError('Chromaprint session has an active async native call', 'invalid_state')
+    }
   }
 }
 
@@ -236,6 +337,21 @@ export function fingerprintPcm(
   try {
     session.feed(samples)
     return session.finish()
+  } finally {
+    session.close()
+  }
+}
+
+export async function fingerprintPcmAsync(
+  samples: Int16Array,
+  sampleRate: number,
+  channels: number,
+  algorithm = CHROMAPRINT_DEFAULT_ALGORITHM,
+): Promise<ChromaprintRawFingerprint> {
+  const session = new ChromaprintSession(sampleRate, channels, algorithm)
+  try {
+    await session.feedAsync(samples)
+    return await session.finishAsync()
   } finally {
     session.close()
   }

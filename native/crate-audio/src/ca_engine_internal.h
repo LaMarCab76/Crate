@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
   int enabled;
   int count;
+  int has_active;
   float freqs[CA_MAX_EQ_BANDS];
   float gains[CA_MAX_EQ_BANDS];
   float bandwidth;
@@ -118,16 +119,23 @@ struct ca_player {
   _Atomic int ended_flag;
   _Atomic int switch_flag;
   _Atomic int drained_flag;
+  _Atomic int need_wake;         /* decode thread parked waiting for RT wake */
+  _Atomic int retire_pending;    /* items[0] awaits retirement once items[1] plays */
+  _Atomic int64_t retire_serial; /* items[1].serial while retire_pending == 1 */
   _Atomic int pending_seek;
   _Atomic uint64_t pending_seek_bits;
   _Atomic uint32_t volume_bits;
   _Atomic uint32_t gain_override_bits;
   _Atomic uint32_t gain_override_seq;
 
-  /* EQ: parameters handed over under eq_lock, coefficients owned by the
-   * callback (recomputed when the device rate changes). */
+  /* EQ: parameters and precomputed coefficients handed over under eq_lock;
+   * the callback only swaps them in (no transcendental math on RT thread). */
   ca_mutex eq_lock;
   ca_eq_params eq_next;
+  ca_biquad_coeffs eq_next_coeffs[CA_MAX_EQ_BANDS];
+  int eq_next_rate;
+  int eq_next_coeffs_rate;
+  int eq_next_reset;
   _Atomic int eq_dirty;
   ca_eq_params eq_active;
   int eq_rate;
@@ -140,9 +148,17 @@ struct ca_player {
   ca_mutex tap_lock;
   float *tap;
   _Atomic uint64_t tap_write;
+  _Atomic uint64_t tap_base;
+  _Atomic uint64_t tap_demand_until;
+  int cb_tap_active;
   int tap_channels;
   ca_fft *fft;             /* only used from ca_player_get_fft callers */
   float *analysis;         /* CA_TAP_FRAMES * CA_MAX_OUT_CHANNELS scratch */
+  uint64_t fft_cache_write;
+  uint64_t fft_cache_base;
+  int fft_cache_channels;
+  int fft_cache_valid;
+  float fft_cache[CA_FFT_BINS];
 };
 
 typedef struct ca_engine {
@@ -187,7 +203,10 @@ typedef struct ca_engine {
   ca_thread control;
   int control_started;
   int control_quit;
+  ca_mutex control_lock;
   ca_cond control_cond;
+  int control_woke;
+  _Atomic int expected_stop;
   _Atomic int notify_rerouted;
   _Atomic int notify_stopped;
 
@@ -221,6 +240,9 @@ void ca__engine_mix(float *out, uint32_t frames);
 void ca__engine_render(float *out, uint32_t frames, int *rate, int *channels);
 /* Returns once any mix pass running at call time has finished. */
 void ca__engine_wait_for_mix(void);
+/* Wakes the control thread (leaf lock only; _rt variant uses trylock). */
+void ca__engine_wake_control(void);
+void ca__engine_wake_control_rt(void);
 
 /* ca_player.c */
 void ca__player_hold(ca_player *player);
@@ -228,7 +250,10 @@ void ca__player_release(ca_player *player);
 /* Rebuilds ring and decoders after the device format changed. Player held,
  * command_lock and lock taken. */
 int ca__player_reconfigure(ca_player *player, int rate, int channels, int advance);
-void ca__player_consume(ca_player *player, float *mix, uint32_t frames, int channels);
+/* Consumes frames into `mix`. With overwrite=1, writes directly into `mix`
+ * (zeroing any unfilled tail) and returns 1 when anything was written; returns
+ * 0 without touching `mix` when idle. */
+int ca__player_consume(ca_player *player, float *mix, uint32_t frames, int channels, int overwrite);
 uint64_t ca__player_buffered_frames(ca_player *player);
 double ca__player_position(ca_player *player);
 

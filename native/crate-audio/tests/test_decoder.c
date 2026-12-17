@@ -249,6 +249,76 @@ static void test_seek(void) {
     CHECK(err < 0.02, "%s: RMS error after seek %g (pre-roll or offset wrong)", lossy[i], err);
     ca_decoder_close(dec);
   }
+
+  /* Repeated seeks on a resampled stream must reuse and cleanly flush SwrContext. */
+  {
+    char path[1024];
+    ca_decode_opts opts = {CA_SAMPLE_F32, 48000, 0, 0};
+    ca_decoder *dec = ca_decoder_open_file(fixture_path(path, sizeof path, "ref-44100-16-stereo.wav"), &opts);
+    CHECK(dec != NULL, "resampled seek open");
+    if (dec) {
+      float buffer[4096 * 2];
+      CHECK(ca_decoder_read(dec, buffer, 2048) == 2048, "resampled initial read");
+      const double targets[] = {0.5, 0.25, 0.7};
+      for (size_t t = 0; t < sizeof targets / sizeof targets[0]; t++) {
+        CHECK(ca_decoder_seek(dec, targets[t]) == CA_OK, "resampled seek %.2f", targets[t]);
+        int64_t n = ca_decoder_read(dec, buffer, 4096);
+        CHECK(n == 4096, "resampled read after seek %.2f returned %lld", targets[t], (long long)n);
+        decoded_audio view = {buffer, n, 2, 48000};
+        /* Skip filter ramp-in (~64 frames) after flush. */
+        double err = rms_error(&view, 128, n - 256, llround(targets[t] * 48000.0));
+        CHECK(err < 0.005, "resampled seek %.2f RMS error %g", targets[t], err);
+      }
+      ca_decoder_close(dec);
+    }
+  }
+
+  /* Seek after decoding on a mono->stereo upmixed stream preserves custom unity matrix. */
+  {
+    char path[1024];
+    ca_decode_opts opts = {CA_SAMPLE_F32, 0, 2, 0};
+    ca_decoder *dec = ca_decoder_open_file(fixture_path(path, sizeof path, "pcm-22050-16-mono.wav"), &opts);
+    CHECK(dec != NULL, "upmix seek open");
+    if (dec) {
+      float buffer[1024 * 2];
+      CHECK(ca_decoder_read(dec, buffer, 512) == 512, "upmix initial read");
+      double target = 0.2;
+      CHECK(ca_decoder_seek(dec, target) == CA_OK, "upmix seek");
+      int64_t n = ca_decoder_read(dec, buffer, 1024);
+      CHECK(n == 1024, "upmix read after seek returned %lld", (long long)n);
+      long long first = llround(target * 22050.0);
+      int mismatches = 0;
+      for (int i = 0; i < n; i++) {
+        float expected = (float)tone_quantized(0, first + i, 22050, 16);
+        if (buffer[i * 2] != expected || buffer[i * 2 + 1] != expected) mismatches++;
+      }
+      CHECK(mismatches == 0, "upmix seek had %d mismatches", mismatches);
+      ca_decoder_close(dec);
+    }
+  }
+
+  /* Odd read sizes exercise fifo_reserve tail-space fast path and compaction. */
+  {
+    char path[1024];
+    ca_decoder *dec = ca_decoder_open_file(fixture_path(path, sizeof path, "flac-44100-16-stereo.flac"), NULL);
+    CHECK(dec != NULL, "odd-chunk open");
+    if (dec) {
+      float *samples = malloc(sizeof(float) * 44100 * 2);
+      long long total = 0;
+      while (total < 44100) {
+        int64_t want = 44100 - total < 333 ? 44100 - total : 333;
+        int64_t n = ca_decoder_read(dec, samples + total * 2, want);
+        if (n <= 0) break;
+        total += n;
+      }
+      CHECK(total == 44100, "odd-chunk decoded %lld frames", total);
+      decoded_audio view = {samples, total, 2, 44100};
+      double err = tone_error(&view, 16, 0, total, 0);
+      CHECK(err <= tolerance_for_bits(16), "odd-chunk max error %g", err);
+      free(samples);
+      ca_decoder_close(dec);
+    }
+  }
 }
 
 static unsigned char *read_whole_file(const char *path, long *size) {

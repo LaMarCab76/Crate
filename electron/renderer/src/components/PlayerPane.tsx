@@ -1,4 +1,4 @@
-import { type CSSProperties, Fragment, type DragEvent, type MouseEvent, type RefObject, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, Fragment, type DragEvent, type MouseEvent, type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Artwork } from './Artwork'
 import { CrossfadeArtwork } from './CrossfadeArtwork'
 import { CodecStrip } from './CodecStrip'
@@ -10,6 +10,8 @@ import { UpNextToast } from './UpNextToast'
 import { TrackLoadingOverlay } from './TrackLoadingOverlay'
 import { ContextMenu } from './ContextMenu'
 import { trackMenuHeader } from './MediaActions'
+import { QueueRemainingTime, useThrottledVolumeControl } from './PlaybackProgress'
+import { useVirtualQueueWindow } from './VirtualQueueList'
 import { fmtTime, formatFeatured, formatPlaybackTimePair, splitArtist } from '@renderer/utils/format'
 import {
   TRACK_DELETE_ROW_EASE,
@@ -51,6 +53,10 @@ type InertPanelProps = { inert?: '' }
 const PLAYER_ACCORDION_EXIT_MS = 320
 // The artwork's 320ms size transition (.pp-player.art-easing) plus slack.
 const PLAYER_ART_EASE_MS = PLAYER_ACCORDION_EXIT_MS + 40
+// Matches .pp-tab-slider's 420ms slide transition in globals.css.
+const PLAYER_TAB_EXIT_MS = 440
+const QUEUE_ROW_HEIGHT_PX = 52
+const noopJump = async (_index: number) => {}
 
 const getInertPanelProps = (inactive: boolean): InertPanelProps =>
   inactive ? { inert: '' } : {}
@@ -138,22 +144,9 @@ export function PlayerPane({
   const [lastTrack, setLastTrack] = useState<Track | null>(() => currentTrack)
   const track = currentTrack ?? lastTrack
   const status = usePlaybackStore(s => s.status)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
-  const volume = usePlaybackStore(s => s.volume)
-  const queueNext = useQueueUpNext()
-  const queueTracks = useQueueTracks()
-  const queueHistory = useQueueHistory()
-  const currentQueueIndex = useQueueIndex()
-  const jumpTo = useQueueStore(s => s.jumpTo)
-  const moveQueueTrack = useQueueStore(s => s.moveQueueTrack)
-  const moveTrackToNext = useQueueStore(s => s.moveTrackToNext)
-  const moveTrackToEnd = useQueueStore(s => s.moveTrackToEnd)
   const togglePlay = useQueueStore(s => s.togglePlay)
-  const seek = useQueueStore(s => s.seek)
   const next = useQueueStore(s => s.next)
   const previous = useQueueStore(s => s.previous)
-  const setVolume = useQueueStore(s => s.setVolume)
   const isTrackTransitioning = useQueueStore(s => s.isTrackTransitioning)
   const shuffle = useQueueStore(s => s.shuffle)
   const repeat = useQueueStore(s => s.repeat)
@@ -184,8 +177,8 @@ export function PlayerPane({
   // The card mounts off-screen and slides in on the next frames, so opening it
   // from the bottom player animates instead of popping in.
   const [entered, setEntered] = useState(false)
-  const [dragProgress, setDragProgress] = useState<number | null>(null)
   const [activeTab, setActiveTab] = useState<PlayerTab>('nowPlaying')
+  const upNextMounted = useMountedWhileOpen(isOpen && activeTab === 'upNext', PLAYER_TAB_EXIT_MS)
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false)
   const [outputDevices, setOutputDevices] = useState<AudioOutputDevice[]>([])
   const [deviceLoading, setDeviceLoading] = useState(false)
@@ -193,16 +186,7 @@ export function PlayerPane({
   const [exclusiveState, setExclusiveState] = useState<ExclusiveModeState>({ enabled: false, deviceId: null })
   const [exclusiveBusy, setExclusiveBusy] = useState(false)
   const [exclusiveError, setExclusiveError] = useState<string | null>(null)
-  const [queueMenuOpen, setQueueMenuOpen] = useState(false)
-  const [queueContextMenu, setQueueContextMenu] = useState<{ x: number; y: number; index: number } | null>(null)
-  const [draggingQueueIndex, setDraggingQueueIndex] = useState<number | null>(null)
-  const [dragOverQueueIndex, setDragOverQueueIndex] = useState<number | null>(null)
   const deviceMenuRef = useRef<HTMLDivElement>(null)
-  const queueMenuRef = useRef<HTMLDivElement>(null)
-  const queueReorderMode = useQueueReorderMode()
-  const setQueueReorderMode = useQueueStore(s => s.setQueueReorderMode)
-  const queueLength = queueTracks.length
-  const queueMinMoveIndex = Math.max(currentQueueIndex + 1, 0)
 
   useEffect(() => {
     if (currentTrack) setLastTrack(currentTrack)
@@ -211,30 +195,6 @@ export function PlayerPane({
   useEffect(() => {
     if (album) setLastAlbum(album)
   }, [album])
-
-  useEffect(() => {
-    setQueueMenuOpen(false)
-    setQueueContextMenu(null)
-  }, [track?.dbId])
-
-  useEffect(() => {
-    if (!queueReorderMode) {
-      setDraggingQueueIndex(null)
-      setDragOverQueueIndex(null)
-    }
-  }, [queueReorderMode])
-
-  useEffect(() => {
-    if (!queueReorderMode || draggingQueueIndex == null) return
-
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') clearQueueDragState()
-    }
-    window.addEventListener('keydown', onEscape)
-    return () => {
-      window.removeEventListener('keydown', onEscape)
-    }
-  }, [queueReorderMode, draggingQueueIndex])
 
   useEffect(() => {
     const inner = { id: 0 }
@@ -253,141 +213,6 @@ export function PlayerPane({
     return () => window.clearTimeout(timeout)
   }, [artEasing, accordionLayout])
 
-  const totalQueueRemainingSec =
-    Math.max(0, durationSec - positionSec) + queueNext.reduce((sum, item) => sum + item.d, 0)
-  const totalQueueRemainingText = useMemo(() => {
-    const total = Math.max(0, Math.floor(totalQueueRemainingSec))
-    const hh = Math.floor(total / 3600)
-    const mm = Math.floor((total % 3600) / 60)
-    const ss = total % 60
-    if (hh > 0) return `${hh}:${mm.toString().padStart(2, '0')}:${ss.toString().padStart(2, '0')}`
-    return `${mm}:${ss.toString().padStart(2, '0')}`
-  }, [totalQueueRemainingSec])
-  const queueDeleteStyle = {
-    '--track-delete-row-duration': `${TRACK_DELETE_ROW_MS}ms`,
-    '--track-delete-row-ease': TRACK_DELETE_ROW_EASE,
-  } as CSSProperties
-
-  const confirmQueueReorder = (action: () => void) => {
-    action()
-  }
-
-  const queueMoveToNext = (index: number) => {
-    confirmQueueReorder(() => {
-      moveTrackToNext(index)
-    })
-    setQueueContextMenu(null)
-  }
-
-  const queueMoveToEnd = (index: number) => {
-    confirmQueueReorder(() => {
-      moveTrackToEnd(index)
-    })
-    setQueueContextMenu(null)
-  }
-
-  const clampQueueDropIndex = (value: number): number => {
-    const maxIndex = Math.max(0, queueLength)
-    return Number.isFinite(value)
-      ? Math.max(queueMinMoveIndex, Math.min(maxIndex, value))
-      : queueMinMoveIndex
-  }
-
-  const normalizedDropIndex = (fromIndex: number, targetIndex: number): number => {
-    return targetIndex > fromIndex ? targetIndex - 1 : targetIndex
-  }
-
-  const clearQueueDragState = () => {
-    setDraggingQueueIndex(null)
-    setDragOverQueueIndex(null)
-  }
-
-  const queueShouldPushDown = (index: number): boolean => {
-    if (draggingQueueIndex == null || dragOverQueueIndex == null) return false
-
-    const normalizedTarget = normalizedDropIndex(draggingQueueIndex, dragOverQueueIndex)
-    if (normalizedTarget === draggingQueueIndex) return false
-
-    if (draggingQueueIndex < normalizedTarget) {
-      return index > draggingQueueIndex && index <= normalizedTarget
-    }
-
-    return index >= normalizedTarget && index < draggingQueueIndex
-  }
-
-  const commitQueueMove = (fromIndex: number, overIndex: number | null) => {
-    const clampedTarget = clampQueueDropIndex(overIndex ?? fromIndex)
-    const normalized = normalizedDropIndex(fromIndex, clampedTarget)
-
-    if (normalized === fromIndex || normalized < queueMinMoveIndex || normalized >= queueLength) {
-      clearQueueDragState()
-      return
-    }
-
-    moveQueueTrack(fromIndex, normalized)
-    clearQueueDragState()
-  }
-
-  const handleQueueDragStart = (event: DragEvent<HTMLButtonElement>, index: number) => {
-    if (!queueReorderMode) return
-    if (index <= currentQueueIndex) return
-
-    setDraggingQueueIndex(index)
-    setDragOverQueueIndex(clampQueueDropIndex(index))
-    event.dataTransfer.setData('text/queue-item', String(index))
-    event.dataTransfer.effectAllowed = 'move'
-  }
-
-  const handleQueueDragOver = (event: DragEvent<HTMLDivElement>, index: number) => {
-    if (!queueReorderMode || draggingQueueIndex == null) return
-    event.preventDefault()
-    const rect = event.currentTarget.getBoundingClientRect()
-    const isAfter = event.clientY > rect.top + (rect.height / 2)
-    setDragOverQueueIndex(clampQueueDropIndex(index + (isAfter ? 1 : 0)))
-  }
-
-  const handleQueueDrop = (event: DragEvent<HTMLDivElement>, index: number) => {
-    event.preventDefault()
-    if (draggingQueueIndex == null) return
-    commitQueueMove(draggingQueueIndex, dragOverQueueIndex ?? index)
-  }
-
-  const handleQueueDragEnd = () => {
-    clearQueueDragState()
-  }
-
-  const handleQueueListDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!queueReorderMode || draggingQueueIndex == null) return
-    event.preventDefault()
-    if (event.currentTarget === event.target) {
-      setDragOverQueueIndex(queueLength)
-    }
-  }
-
-  const handleQueueListDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (event.currentTarget !== event.target) return
-    if (!queueReorderMode || draggingQueueIndex == null) return
-    clearQueueDragState()
-  }
-
-  const handleQueueListDrop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    if (draggingQueueIndex == null) return
-    commitQueueMove(draggingQueueIndex, dragOverQueueIndex ?? queueLength)
-  }
-
-  const openQueueContextMenu = (event: MouseEvent<HTMLDivElement>, index: number) => {
-    event.preventDefault()
-    setQueueContextMenu({ x: event.clientX, y: event.clientY, index })
-  }
-  // Track under the open queue menu (identity row of the menu).
-  const queueMenuTrack = queueContextMenu ? queueNext[queueContextMenu.index - currentQueueIndex - 1] : undefined
-
-  const toggleQueueShuffle = () => {
-    toggleShuffle()
-    setQueueMenuOpen(false)
-  }
-
   const cycleRepeat = () => {
     setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')
   }
@@ -395,7 +220,6 @@ export function PlayerPane({
   useEffect(() => {
     if (!isOpen) {
       setDeviceMenuOpen(false)
-      setQueueMenuOpen(false)
       setActiveTab('nowPlaying')
     }
   }, [isOpen])
@@ -433,78 +257,10 @@ export function PlayerPane({
     }
   }, [deviceMenuOpen])
 
-  useEffect(() => {
-    if (!queueMenuOpen) return
-
-    const closeOnOutside = (event: PointerEvent) => {
-      const target = event.target
-      if (target instanceof Node && !queueMenuRef.current?.contains(target)) {
-        setQueueMenuOpen(false)
-      }
-    }
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setQueueMenuOpen(false)
-      }
-    }
-
-    window.addEventListener('pointerdown', closeOnOutside)
-    window.addEventListener('keydown', closeOnEscape)
-    return () => {
-      window.removeEventListener('pointerdown', closeOnOutside)
-      window.removeEventListener('keydown', closeOnEscape)
-    }
-  }, [queueMenuOpen])
-
   if (!track) return null
 
   const { primary: artistPrimary, featured: artistFeatured } = splitArtist(track.artist)
   const playing = status === 'playing'
-  const progress = durationSec > 0 ? positionSec / durationSec : 0
-  const displayProgress = dragProgress ?? progress
-  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
-  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
-
-  const onProgressMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if (durationSec <= 0) return
-    const rect = e.currentTarget.getBoundingClientRect()
-
-    const clamp = (clientX: number) =>
-      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-
-    setDragProgress(clamp(e.clientX))
-
-    const onMove = (ev: globalThis.MouseEvent) => setDragProgress(clamp(ev.clientX))
-
-    const onUp = (ev: globalThis.MouseEvent) => {
-      void seek(clamp(ev.clientX) * durationSec)
-      setDragProgress(null)
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
-  }
-
-  const onVolumeMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-
-    const clamp = (clientX: number) =>
-      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-
-    void setVolume(clamp(e.clientX))
-
-    const onMove = (ev: globalThis.MouseEvent) => void setVolume(clamp(ev.clientX))
-
-    const onUp = () => {
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
-  }
 
   const loadOutputDevices = async () => {
     setDeviceLoading(true)
@@ -716,33 +472,7 @@ export function PlayerPane({
                 </div>
 
                 <div className="pp-player-bottom">
-                  <div className="pp-progress">
-                    <div className="slider-wrap" style={{ '--pct': `${displayProgress * 100}%` } as CSSProperties}>
-                      <div
-                        className="track"
-                        onMouseDown={onProgressMouseDown}
-                        onKeyDown={event => {
-                          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-                          event.preventDefault()
-                          void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
-                        }}
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Posición de reproducción"
-                        aria-valuemin={0}
-                        aria-valuemax={Math.max(0, durationSec)}
-                        aria-valuenow={Math.max(0, displayPositionSec)}
-                        aria-valuetext={displayTimes.elapsedText}
-                      >
-                        <div className="fill" style={{ width: `${displayProgress * 100}%` }} />
-                      </div>
-                      <div className="dot" aria-hidden="true" />
-                    </div>
-                    <div className="times">
-                      <span>{displayTimes.elapsedText}</span>
-                      <span>-{displayTimes.remainingText}</span>
-                    </div>
-                  </div>
+                  <PlayerPaneProgress />
 
                   <div className="pp-controls">
                     <button
@@ -767,29 +497,7 @@ export function PlayerPane({
                   </div>
 
                   <div className="pp-volume">
-                    <span className="ic"><Icon name={volume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
-                    <div className="slider-wrap" style={{ '--pct': `${volume * 100}%` } as CSSProperties}>
-                      <div
-                        className="track"
-                        onMouseDown={onVolumeMouseDown}
-                        onKeyDown={event => {
-                          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowDown' && event.key !== 'ArrowRight' && event.key !== 'ArrowUp') return
-                          event.preventDefault()
-                          const direction = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 0.05 : -0.05
-                          void setVolume(Math.max(0, Math.min(1, volume + direction)))
-                        }}
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Volumen"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={Math.round(volume * 100)}
-                        aria-valuetext={`${Math.round(volume * 100)}%`}
-                      >
-                        <div className="fill" style={{ width: `${volume * 100}%` }} />
-                      </div>
-                      <div className="dot" aria-hidden="true" />
-                    </div>
+                    <PlayerPaneVolumeSlider />
                     <div className="output-device-control" ref={deviceMenuRef}>
                       <button
                         type="button"
@@ -930,125 +638,17 @@ export function PlayerPane({
               aria-hidden={activeTab !== 'upNext'}
               {...getInertPanelProps(activeTab !== 'upNext')}
             >
-              <div className="pp-queue">
-                <div className="queue-head">
-                  <h3>Up Next</h3>
-                  <div className="queue-remaining">{totalQueueRemainingText} remaining</div>
-                  {track && (
-                    <>
-                      <div className="queue-options" ref={queueMenuRef}>
-                        <button
-                          type="button"
-                          className={`queue-options-trigger${queueMenuOpen ? ' active' : ''}`}
-                          title="Opciones de Up Next"
-                          aria-label="Opciones de Up Next"
-                          aria-expanded={queueMenuOpen}
-                          onClick={() => setQueueMenuOpen(open => !open)}
-                        >
-                          <Icon name="ellipsis" size={14} />
-                        </button>
-                        {queueMenuOpen && (
-                          <div className="queue-options-menu" role="menu" aria-label="Opciones de Up Next">
-                            <button
-                              type="button"
-                              className={`queue-options-item${queueReorderMode ? ' active' : ''}`}
-                              role="menuitem"
-                              aria-pressed={queueReorderMode}
-                              onClick={() => {
-                                setQueueReorderMode(!queueReorderMode)
-                                setQueueMenuOpen(false)
-                              }}
-                            >
-                              <Icon name="sortAZ" size={14} />
-                              <span>Reordenar cola</span>
-                            </button>
-                            <button
-                              type="button"
-                              className={`queue-options-item${shuffle ? ' active' : ''}`}
-                              role="menuitem"
-                              aria-pressed={shuffle}
-                              onClick={toggleQueueShuffle}
-                            >
-                              <Icon name="shuffle" size={14} />
-                              <span>Aleatorio</span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      {queueContextMenu && (
-                        <ContextMenu
-                          x={queueContextMenu.x}
-                          y={queueContextMenu.y}
-                          header={queueMenuTrack ? trackMenuHeader(queueMenuTrack) : undefined}
-                          items={[
-                            {
-                              id: 'move-next',
-                              label: 'Mover como siguiente',
-                              icon: 'chevD',
-                              onSelect: () => queueMoveToNext(queueContextMenu.index),
-                            },
-                            {
-                              id: 'move-end',
-                              label: 'Mover al final',
-                              icon: 'chevR',
-                              onSelect: () => queueMoveToEnd(queueContextMenu.index),
-                            },
-                          ]}
-                          onClose={() => setQueueContextMenu(null)}
-                        />
-                      )}
-                    </>
-                  )}
-                </div>
-                <div
-                  className={`queue-list${queueReorderMode ? ' reorder-mode' : ''}`}
-                  style={queueDeleteStyle}
-                  onDragOver={handleQueueListDragOver}
-                  onDrop={handleQueueListDrop}
-                  onDragEnd={handleQueueDragEnd}
-                  onDragLeave={handleQueueListDragLeave}
-                >
-                  <div className="queue-section-label">Playing from · {displayAlbum?.title ?? '—'}</div>
-                  <div className="queue-item now">
-                    <div className="art"><Artwork album={displayAlbum} radius={8} /></div>
-                    <div className="queue-item-meta">
-                      <div className="t">{track.t}</div>
-                      <div className="a">{artistPrimary}</div>
-                      {artistFeatured.length > 0 && (
-                        <div className="pp-feat">{formatFeatured(artistFeatured)}</div>
-                      )}
-                    </div>
-                    <span className="queue-now-eq">
-                      <EQBars active={isOpen && activeTab === 'upNext'} />
-                    </span>
-                  </div>
-                  {queueNext.length === 0 && queueHistory.length === 0 && (
-                    <div className="queue-section-label queue-empty-label">
-                      Queue is empty
-                    </div>
-                  )}
-                  {queueNext.map((t, offset) => {
-                    const queueIndex = currentQueueIndex + 1 + offset
-                    return (
-                      <QueueItem
-                        key={t.id}
-                        track={t}
-                        reorderMode={queueReorderMode}
-                        dragging={queueIndex === draggingQueueIndex}
-                        pushDown={queueShouldPushDown(queueIndex)}
-                        onDoubleClick={() => { void jumpTo(queueIndex) }}
-                        onContextMenu={event => openQueueContextMenu(event, queueIndex)}
-                        onDragStart={event => handleQueueDragStart(event, queueIndex)}
-                        onDragOver={event => handleQueueDragOver(event, queueIndex)}
-                        onDrop={event => handleQueueDrop(event, queueIndex)}
-                        onDragEnd={handleQueueDragEnd}
-                      />
-                    )
-                  })}
-                  {queueHistory.length > 0 && <div className="queue-section-label">History</div>}
-                  {queueHistory.slice().reverse().map(t => <QueueItem key={`h-${t.id}`} track={t} dim />)}
-                </div>
-              </div>
+              {upNextMounted && (
+                <PlayerPaneUpNext
+                  active={isOpen && activeTab === 'upNext'}
+                  track={track}
+                  displayAlbum={displayAlbum}
+                  artistPrimary={artistPrimary}
+                  artistFeatured={artistFeatured}
+                  shuffle={shuffle}
+                  toggleShuffle={toggleShuffle}
+                />
+              )}
             </div>
           </div>
         </div>
@@ -1057,30 +657,517 @@ export function PlayerPane({
   )
 }
 
-function QueueItem({
+function PlayerPaneProgress() {
+  const positionSec = usePlaybackStore(s => s.positionSec)
+  const durationSec = usePlaybackStore(s => s.durationSec)
+  const seek = useQueueStore(s => s.seek)
+  const [dragProgress, setDragProgress] = useState<number | null>(null)
+
+  const progress = durationSec > 0 ? positionSec / durationSec : 0
+  const displayProgress = dragProgress ?? progress
+  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
+  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
+
+  const onProgressMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (durationSec <= 0) return
+    const rect = e.currentTarget.getBoundingClientRect()
+
+    const clamp = (clientX: number) =>
+      Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+
+    setDragProgress(clamp(e.clientX))
+
+    const onMove = (ev: globalThis.MouseEvent) => setDragProgress(clamp(ev.clientX))
+
+    const onUp = (ev: globalThis.MouseEvent) => {
+      void seek(clamp(ev.clientX) * durationSec)
+      setDragProgress(null)
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+    }
+
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  return (
+    <div className="pp-progress">
+      <div className="slider-wrap" style={{ '--pct': `${displayProgress * 100}%` } as CSSProperties}>
+        <div
+          className="track"
+          onMouseDown={onProgressMouseDown}
+          onKeyDown={event => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+            event.preventDefault()
+            void seek(Math.max(0, Math.min(durationSec, positionSec + (event.key === 'ArrowRight' ? 5 : -5))))
+          }}
+          role="slider"
+          tabIndex={0}
+          aria-label="Posición de reproducción"
+          aria-valuemin={0}
+          aria-valuemax={Math.max(0, durationSec)}
+          aria-valuenow={Math.max(0, displayPositionSec)}
+          aria-valuetext={displayTimes.elapsedText}
+        >
+          <div className="fill" style={{ width: `${displayProgress * 100}%` }} />
+        </div>
+        <div className="dot" aria-hidden="true" />
+      </div>
+      <div className="times">
+        <span>{displayTimes.elapsedText}</span>
+        <span>-{displayTimes.remainingText}</span>
+      </div>
+    </div>
+  )
+}
+
+function PlayerPaneVolumeSlider() {
+  const { displayVolume, pctStyle, onMouseDown, onKeyDown } = useThrottledVolumeControl()
+
+  return (
+    <>
+      <span className="ic"><Icon name={displayVolume === 0 ? 'volumeM' : 'volume'} size={15} /></span>
+      <div className="slider-wrap" style={pctStyle}>
+        <div
+          className="track"
+          onMouseDown={onMouseDown}
+          onKeyDown={onKeyDown}
+          role="slider"
+          tabIndex={0}
+          aria-label="Volumen"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(displayVolume * 100)}
+          aria-valuetext={`${Math.round(displayVolume * 100)}%`}
+        >
+          <div className="fill" style={{ width: `${displayVolume * 100}%` }} />
+        </div>
+        <div className="dot" aria-hidden="true" />
+      </div>
+    </>
+  )
+}
+
+interface PlayerPaneUpNextProps {
+  active: boolean
+  track: Track
+  displayAlbum: Album | null | undefined
+  artistPrimary: string
+  artistFeatured: string[]
+  shuffle: boolean
+  toggleShuffle: () => void
+}
+
+function PlayerPaneUpNext({
+  active,
   track,
+  displayAlbum,
+  artistPrimary,
+  artistFeatured,
+  shuffle,
+  toggleShuffle,
+}: PlayerPaneUpNextProps) {
+  const queueNext = useQueueUpNext()
+  const queueTracks = useQueueTracks()
+  const queueHistory = useQueueHistory()
+  const currentQueueIndex = useQueueIndex()
+  const jumpTo = useQueueStore(s => s.jumpTo)
+  const moveQueueTrack = useQueueStore(s => s.moveQueueTrack)
+  const moveTrackToNext = useQueueStore(s => s.moveTrackToNext)
+  const moveTrackToEnd = useQueueStore(s => s.moveTrackToEnd)
+  const queueReorderMode = useQueueReorderMode()
+  const setQueueReorderMode = useQueueStore(s => s.setQueueReorderMode)
+
+  const [queueMenuOpen, setQueueMenuOpen] = useState(false)
+  const [queueContextMenu, setQueueContextMenu] = useState<{ x: number; y: number; index: number } | null>(null)
+  const [draggingQueueIndex, setDraggingQueueIndex] = useState<number | null>(null)
+  const [dragOverQueueIndex, setDragOverQueueIndex] = useState<number | null>(null)
+
+  const queueMenuRef = useRef<HTMLDivElement>(null)
+  const queueListRef = useRef<HTMLDivElement>(null)
+  const upcomingAnchorRef = useRef<HTMLDivElement>(null)
+
+  const queueLength = queueTracks.length
+  const queueMinMoveIndex = Math.max(currentQueueIndex + 1, 0)
+
+  const dragStateRef = useRef({
+    queueReorderMode,
+    currentQueueIndex,
+    queueLength,
+    queueMinMoveIndex,
+    draggingQueueIndex,
+    dragOverQueueIndex,
+  })
+  dragStateRef.current = {
+    queueReorderMode,
+    currentQueueIndex,
+    queueLength,
+    queueMinMoveIndex,
+    draggingQueueIndex,
+    dragOverQueueIndex,
+  }
+
+  const clearQueueDragState = useCallback(() => {
+    setDraggingQueueIndex(null)
+    setDragOverQueueIndex(null)
+  }, [])
+
+  useEffect(() => {
+    setQueueMenuOpen(false)
+    setQueueContextMenu(null)
+  }, [track.dbId])
+
+  useEffect(() => {
+    if (!active) {
+      setQueueMenuOpen(false)
+      setQueueContextMenu(null)
+    }
+  }, [active])
+
+  useEffect(() => {
+    if (!queueReorderMode) {
+      clearQueueDragState()
+    }
+  }, [clearQueueDragState, queueReorderMode])
+
+  useEffect(() => {
+    if (!queueReorderMode || draggingQueueIndex == null) return
+
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') clearQueueDragState()
+    }
+    window.addEventListener('keydown', onEscape)
+    return () => {
+      window.removeEventListener('keydown', onEscape)
+    }
+  }, [clearQueueDragState, queueReorderMode, draggingQueueIndex])
+
+  useEffect(() => {
+    if (!queueMenuOpen) return
+
+    const closeOnOutside = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof Node && !queueMenuRef.current?.contains(target)) {
+        setQueueMenuOpen(false)
+      }
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setQueueMenuOpen(false)
+      }
+    }
+
+    window.addEventListener('pointerdown', closeOnOutside)
+    window.addEventListener('keydown', closeOnEscape)
+    return () => {
+      window.removeEventListener('pointerdown', closeOnOutside)
+      window.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [queueMenuOpen])
+
+  const upcomingDurationSec = useMemo(
+    () => queueNext.reduce((sum, item) => sum + item.d, 0),
+    [queueNext],
+  )
+  const reversedHistory = useMemo(() => [...queueHistory].reverse(), [queueHistory])
+  const queueDeleteStyle = useMemo(() => ({
+    '--track-delete-row-duration': `${TRACK_DELETE_ROW_MS}ms`,
+    '--track-delete-row-ease': TRACK_DELETE_ROW_EASE,
+  }) as CSSProperties, [])
+
+  const confirmQueueReorder = (action: () => void) => {
+    action()
+  }
+
+  const queueMoveToNext = (index: number) => {
+    confirmQueueReorder(() => {
+      moveTrackToNext(index)
+    })
+    setQueueContextMenu(null)
+  }
+
+  const queueMoveToEnd = (index: number) => {
+    confirmQueueReorder(() => {
+      moveTrackToEnd(index)
+    })
+    setQueueContextMenu(null)
+  }
+
+  const normalizedDropIndex = (fromIndex: number, targetIndex: number): number => {
+    return targetIndex > fromIndex ? targetIndex - 1 : targetIndex
+  }
+
+  const clampQueueDropIndex = useCallback((value: number): number => {
+    const { queueLength: len, queueMinMoveIndex: minIdx } = dragStateRef.current
+    const maxIndex = Math.max(0, len)
+    return Number.isFinite(value)
+      ? Math.max(minIdx, Math.min(maxIndex, value))
+      : minIdx
+  }, [])
+
+  const queueShouldPushDown = (index: number): boolean => {
+    if (draggingQueueIndex == null || dragOverQueueIndex == null) return false
+
+    const normalizedTarget = normalizedDropIndex(draggingQueueIndex, dragOverQueueIndex)
+    if (normalizedTarget === draggingQueueIndex) return false
+
+    if (draggingQueueIndex < normalizedTarget) {
+      return index > draggingQueueIndex && index <= normalizedTarget
+    }
+
+    return index >= normalizedTarget && index < draggingQueueIndex
+  }
+
+  const commitQueueMove = useCallback((fromIndex: number, overIndex: number | null) => {
+    const { queueLength: len, queueMinMoveIndex: minIdx } = dragStateRef.current
+    const clampedTarget = clampQueueDropIndex(overIndex ?? fromIndex)
+    const normalized = normalizedDropIndex(fromIndex, clampedTarget)
+
+    if (normalized === fromIndex || normalized < minIdx || normalized >= len) {
+      clearQueueDragState()
+      return
+    }
+
+    moveQueueTrack(fromIndex, normalized)
+    clearQueueDragState()
+  }, [clampQueueDropIndex, clearQueueDragState, moveQueueTrack])
+
+  const handleQueueDragStart = useCallback((event: DragEvent<HTMLButtonElement>, index: number) => {
+    const { queueReorderMode: reorder, currentQueueIndex: curIdx } = dragStateRef.current
+    if (!reorder) return
+    if (index <= curIdx) return
+
+    setDraggingQueueIndex(index)
+    setDragOverQueueIndex(clampQueueDropIndex(index))
+    event.dataTransfer.setData('text/queue-item', String(index))
+    event.dataTransfer.effectAllowed = 'move'
+  }, [clampQueueDropIndex])
+
+  const handleQueueDragOver = useCallback((event: DragEvent<HTMLDivElement>, index: number) => {
+    const { queueReorderMode: reorder, draggingQueueIndex: draggingIdx } = dragStateRef.current
+    if (!reorder || draggingIdx == null) return
+    event.preventDefault()
+    const rect = event.currentTarget.getBoundingClientRect()
+    const isAfter = event.clientY > rect.top + (rect.height / 2)
+    setDragOverQueueIndex(clampQueueDropIndex(index + (isAfter ? 1 : 0)))
+  }, [clampQueueDropIndex])
+
+  const handleQueueDrop = useCallback((event: DragEvent<HTMLDivElement>, index: number) => {
+    event.preventDefault()
+    const { draggingQueueIndex: draggingIdx, dragOverQueueIndex: overIdx } = dragStateRef.current
+    if (draggingIdx == null) return
+    commitQueueMove(draggingIdx, overIdx ?? index)
+  }, [commitQueueMove])
+
+  const handleQueueDragEnd = useCallback(() => {
+    clearQueueDragState()
+  }, [clearQueueDragState])
+
+  const handleQueueListDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
+    const { queueReorderMode: reorder, draggingQueueIndex: draggingIdx, queueLength: len } = dragStateRef.current
+    if (!reorder || draggingIdx == null) return
+    event.preventDefault()
+    if (event.currentTarget === event.target) {
+      setDragOverQueueIndex(len)
+    }
+  }, [])
+
+  const handleQueueListDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget !== event.target) return
+    const { queueReorderMode: reorder, draggingQueueIndex: draggingIdx } = dragStateRef.current
+    if (!reorder || draggingIdx == null) return
+    clearQueueDragState()
+  }, [clearQueueDragState])
+
+  const handleQueueListDrop = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const { draggingQueueIndex: draggingIdx, dragOverQueueIndex: overIdx, queueLength: len } = dragStateRef.current
+    if (draggingIdx == null) return
+    commitQueueMove(draggingIdx, overIdx ?? len)
+  }, [commitQueueMove])
+
+  const openQueueContextMenu = useCallback((event: MouseEvent<HTMLDivElement>, index: number) => {
+    event.preventDefault()
+    setQueueContextMenu({ x: event.clientX, y: event.clientY, index })
+  }, [])
+
+  const queueWindow = useVirtualQueueWindow({
+    count: queueNext.length,
+    rowHeight: QUEUE_ROW_HEIGHT_PX,
+    scrollRef: queueListRef,
+    anchorRef: upcomingAnchorRef,
+    anchorEdge: 'bottom',
+  })
+
+  const visibleQueueNext = queueNext.slice(queueWindow.start, queueWindow.end)
+  // Track under the open queue menu (identity row of the menu).
+  const queueMenuTrack = queueContextMenu ? queueNext[queueContextMenu.index - currentQueueIndex - 1] : undefined
+
+  const toggleQueueShuffle = () => {
+    toggleShuffle()
+    setQueueMenuOpen(false)
+  }
+
+  return (
+    <div className="pp-queue">
+      <div className="queue-head">
+        <h3>Up Next</h3>
+        <QueueRemainingTime
+          upcomingDurationSec={upcomingDurationSec}
+          active={active}
+          className="queue-remaining"
+        />
+        <div className="queue-options" ref={queueMenuRef}>
+          <button
+            type="button"
+            className={`queue-options-trigger${queueMenuOpen ? ' active' : ''}`}
+            title="Opciones de Up Next"
+            aria-label="Opciones de Up Next"
+            aria-expanded={queueMenuOpen}
+            onClick={() => setQueueMenuOpen(open => !open)}
+          >
+            <Icon name="ellipsis" size={14} />
+          </button>
+          {queueMenuOpen && (
+            <div className="queue-options-menu" role="menu" aria-label="Opciones de Up Next">
+              <button
+                type="button"
+                className={`queue-options-item${queueReorderMode ? ' active' : ''}`}
+                role="menuitem"
+                aria-pressed={queueReorderMode}
+                onClick={() => {
+                  setQueueReorderMode(!queueReorderMode)
+                  setQueueMenuOpen(false)
+                }}
+              >
+                <Icon name="sortAZ" size={14} />
+                <span>Reordenar cola</span>
+              </button>
+              <button
+                type="button"
+                className={`queue-options-item${shuffle ? ' active' : ''}`}
+                role="menuitem"
+                aria-pressed={shuffle}
+                onClick={toggleQueueShuffle}
+              >
+                <Icon name="shuffle" size={14} />
+                <span>Aleatorio</span>
+              </button>
+            </div>
+          )}
+        </div>
+        {queueContextMenu && (
+          <ContextMenu
+            x={queueContextMenu.x}
+            y={queueContextMenu.y}
+            header={queueMenuTrack ? trackMenuHeader(queueMenuTrack) : undefined}
+            items={[
+              {
+                id: 'move-next',
+                label: 'Mover como siguiente',
+                icon: 'chevD',
+                onSelect: () => queueMoveToNext(queueContextMenu.index),
+              },
+              {
+                id: 'move-end',
+                label: 'Mover al final',
+                icon: 'chevR',
+                onSelect: () => queueMoveToEnd(queueContextMenu.index),
+              },
+            ]}
+            onClose={() => setQueueContextMenu(null)}
+          />
+        )}
+      </div>
+      <div
+        ref={queueListRef}
+        className={`queue-list${queueReorderMode ? ' reorder-mode' : ''}`}
+        style={queueDeleteStyle}
+        onDragOver={handleQueueListDragOver}
+        onDrop={handleQueueListDrop}
+        onDragEnd={handleQueueDragEnd}
+        onDragLeave={handleQueueListDragLeave}
+      >
+        <div className="queue-section-label">Playing from · {displayAlbum?.title ?? '—'}</div>
+        <div ref={upcomingAnchorRef} className="queue-item now">
+          <div className="art"><Artwork album={displayAlbum} radius={8} /></div>
+          <div className="queue-item-meta">
+            <div className="t">{track.t}</div>
+            <div className="a">{artistPrimary}</div>
+            {artistFeatured.length > 0 && (
+              <div className="pp-feat">{formatFeatured(artistFeatured)}</div>
+            )}
+          </div>
+          <span className="queue-now-eq">
+            <EQBars active={active} />
+          </span>
+        </div>
+        {queueNext.length === 0 && queueHistory.length === 0 && (
+          <div className="queue-section-label queue-empty-label">
+            Queue is empty
+          </div>
+        )}
+        {queueWindow.padTop > 0 && (
+          <div style={{ height: queueWindow.padTop, pointerEvents: 'none' }} aria-hidden="true" />
+        )}
+        {visibleQueueNext.map((t, indexInWindow) => {
+          const offset = queueWindow.start + indexInWindow
+          const queueIndex = currentQueueIndex + 1 + offset
+          return (
+            <QueueItem
+              key={t.id}
+              track={t}
+              queueIndex={queueIndex}
+              reorderMode={queueReorderMode}
+              dragging={queueIndex === draggingQueueIndex}
+              pushDown={queueShouldPushDown(queueIndex)}
+              jumpTo={jumpTo}
+              openQueueContextMenu={openQueueContextMenu}
+              handleQueueDragStart={handleQueueDragStart}
+              handleQueueDragOver={handleQueueDragOver}
+              handleQueueDrop={handleQueueDrop}
+              handleQueueDragEnd={handleQueueDragEnd}
+            />
+          )
+        })}
+        {queueWindow.padBottom > 0 && (
+          <div style={{ height: queueWindow.padBottom, pointerEvents: 'none' }} aria-hidden="true" />
+        )}
+        {reversedHistory.length > 0 && <div className="queue-section-label">History</div>}
+        {reversedHistory.map(t => (
+          <QueueItem key={`h-${t.id}`} track={t} queueIndex={-1} dim jumpTo={noopJump} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+const QueueItem = memo(function QueueItem({
+  track,
+  queueIndex,
   dim,
   reorderMode,
   dragging,
   pushDown,
-  onDoubleClick,
-  onContextMenu,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  jumpTo,
+  openQueueContextMenu,
+  handleQueueDragStart,
+  handleQueueDragOver,
+  handleQueueDrop,
+  handleQueueDragEnd,
 }: {
   track: Track
+  queueIndex: number
   dim?: boolean
   reorderMode?: boolean
   dragging?: boolean
   pushDown?: boolean
-  onDoubleClick?: () => void
-  onContextMenu?: (event: MouseEvent<HTMLDivElement>) => void
-  onDragStart?: (event: DragEvent<HTMLButtonElement>) => void
-  onDragOver?: (event: DragEvent<HTMLDivElement>) => void
-  onDrop?: (event: DragEvent<HTMLDivElement>) => void
-  onDragEnd?: () => void
+  jumpTo: (index: number) => Promise<void>
+  openQueueContextMenu?: (event: MouseEvent<HTMLDivElement>, index: number) => void
+  handleQueueDragStart?: (event: DragEvent<HTMLButtonElement>, index: number) => void
+  handleQueueDragOver?: (event: DragEvent<HTMLDivElement>, index: number) => void
+  handleQueueDrop?: (event: DragEvent<HTMLDivElement>, index: number) => void
+  handleQueueDragEnd?: () => void
 }) {
   const album = useAlbumByUiId(track.albumId)
   const deletingIds = useDeletingTrackIds()
@@ -1089,11 +1176,11 @@ function QueueItem({
   return (
     <div
       className={`queue-item${isDeleting ? ' deleting' : ''}${reorderMode ? ' reorder-mode' : ''}${dragging ? ' queue-item-dragging' : ''}${pushDown ? ' queue-item-push-down' : ''}`}
-      onDoubleClick={onDoubleClick}
-      onContextMenu={onContextMenu}
-      onDragOver={onDragOver}
-      onDrop={onDrop}
-      onDragEnd={onDragEnd}
+      onDoubleClick={() => { void jumpTo(queueIndex) }}
+      onContextMenu={openQueueContextMenu ? event => openQueueContextMenu(event, queueIndex) : undefined}
+      onDragOver={handleQueueDragOver ? event => handleQueueDragOver(event, queueIndex) : undefined}
+      onDrop={handleQueueDrop ? event => handleQueueDrop(event, queueIndex) : undefined}
+      onDragEnd={handleQueueDragEnd}
       style={dim && !isDeleting ? { opacity: 0.55 } : undefined}
     >
       {reorderMode && (
@@ -1102,8 +1189,8 @@ function QueueItem({
           className="queue-drag-handle"
           title="Reordenar"
           draggable
-          onDragStart={onDragStart}
-          onDragEnd={onDragEnd}
+          onDragStart={event => handleQueueDragStart?.(event, queueIndex)}
+          onDragEnd={handleQueueDragEnd}
           onMouseDown={event => {
             event.stopPropagation()
           }}
@@ -1122,7 +1209,7 @@ function QueueItem({
       <span className="dur">{fmtTime(track.d)}</span>
     </div>
   )
-}
+})
 
 // Volume leveler (Sound Check) controls inside the Audio Output popover. Shares
 // the levelerStore with the Preferences panel, so toggling here updates both.

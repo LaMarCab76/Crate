@@ -1,6 +1,8 @@
 // Pinned inputs for libcrate_audio, Crate's native audio engine: an LGPL-only,
 // audio-only static FFmpeg plus miniaudio, compiled into one shared library.
 
+import { spawnSync } from 'node:child_process'
+
 export const CRATE_AUDIO_VERSION = '1.0.0'
 // Must match CA_API_VERSION in native/crate-audio/include/crate_audio.h.
 export const CRATE_AUDIO_API_VERSION = 1
@@ -49,7 +51,6 @@ export const FFMPEG_CONFIGURE_FLAGS = Object.freeze([
   '--disable-avdevice',
   '--disable-avfilter',
   '--disable-swscale',
-  '--disable-x86asm',
   '--disable-debug',
   '--enable-static',
   '--disable-shared',
@@ -93,13 +94,26 @@ export function crateAudioArtifactName(platform, arch) {
   return `crate-audio-${CRATE_AUDIO_VERSION}-${target.platform}-${target.arch}.zip`
 }
 
+// Returns true when nasm >= 2.13 is available on PATH (required by FFmpeg's
+// standalone x86 SIMD assembly).
+export function hasNasm() {
+  const result = spawnSync('nasm', ['-v'], { encoding: 'utf8' })
+  if (result.error || result.status !== 0) return false
+  const match = /NASM version (\d+)\.(\d+)/i.exec(`${result.stdout ?? ''} ${result.stderr ?? ''}`)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 2 || (major === 2 && minor >= 13)
+}
+
 // Per-architecture FFmpeg configure flags (the build compiles each slice of a
 // macOS universal binary separately and joins them with lipo).
-export function ffmpegTargetFlags(platform, arch) {
+export function ffmpegTargetFlags(platform, arch, options = {}) {
+  const x86asm = options.x86asm ?? hasNasm()
   if (platform === 'darwin') {
     const clangArch = arch === 'arm64' ? 'arm64' : 'x86_64'
     const minVersion = `-mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET}`
-    return [
+    const flags = [
       `--arch=${arch === 'arm64' ? 'aarch64' : 'x86_64'}`,
       '--target-os=darwin',
       '--enable-cross-compile',
@@ -107,7 +121,12 @@ export function ffmpegTargetFlags(platform, arch) {
       `--extra-cflags=${minVersion}`,
       `--extra-ldflags=${minVersion}`,
     ]
+    if (arch !== 'arm64' && !x86asm) flags.push('--disable-x86asm')
+    return flags
   }
-  if (platform === 'win32') return ['--arch=x86_64', '--target-os=mingw32']
-  return ['--arch=x86_64', '--target-os=linux']
+  const flags = platform === 'win32'
+    ? ['--arch=x86_64', '--target-os=mingw32']
+    : ['--arch=x86_64', '--target-os=linux']
+  if (arch !== 'arm64' && !x86asm) flags.push('--disable-x86asm')
+  return flags
 }

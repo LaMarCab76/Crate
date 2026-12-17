@@ -56,7 +56,7 @@ export class ExclusiveModeManager {
   }
 
   invalidateCache(): void {
-    // Device capabilities are read fresh from the engine on every listing.
+    this.engine.invalidateDeviceCache()
   }
 
   async enable(): Promise<ExclusiveModeState> {
@@ -76,7 +76,8 @@ export class ExclusiveModeManager {
       if (!state.enabled) {
         await this.engine.setOutputPolicy({ exclusive: false })
         broadcast('audio:exclusive-changed', {
-          ...this.getState(),
+          enabled: false,
+          deviceId: null,
           reason: 'The new output device does not allow exclusive access',
         })
       } else {
@@ -102,12 +103,13 @@ export class ExclusiveModeManager {
     if (enabled && !supportedPlatform()) {
       return { enabled: false, deviceId: null, reason: 'Exclusive mode is available on macOS and Windows' }
     }
-    const device = this.engine.getOutputDevice()
+    const device = enabled ? this.engine.getOutputDevice() : null
     if (enabled && device && !device.supportsExclusive) {
       return { enabled: false, deviceId: null, reason: `"${device.name}" does not allow exclusive access` }
     }
+    let outputInfo
     try {
-      await this.engine.setOutputPolicy({ exclusive: enabled })
+      outputInfo = await this.engine.setOutputPolicy({ exclusive: enabled })
     } catch (error) {
       await this.engine.setOutputPolicy({ exclusive: false }).catch(() => undefined)
       const state: ExclusiveModeState = {
@@ -118,13 +120,20 @@ export class ExclusiveModeManager {
       broadcast('audio:exclusive-changed', state)
       return state
     }
-    let state = this.getState()
-    if (enabled && !state.enabled) {
+    const active = enabled && this.engine.getOutputPolicy().exclusive && outputInfo.exclusive
+    let state: ExclusiveModeState
+    if (enabled && !active) {
       // The device refused exclusive access and the engine fell back to shared.
       await this.engine.setOutputPolicy({ exclusive: false })
       state = {
-        ...this.getState(),
+        enabled: false,
+        deviceId: null,
         reason: 'The device is in exclusive use by another app or refused exclusive access',
+      }
+    } else {
+      state = {
+        enabled: active,
+        deviceId: active ? (device?.id ?? this.engine.getOutputDevice()?.id ?? null) : null,
       }
     }
     broadcast('audio:exclusive-changed', state)

@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
+  CLOUD_METADATA_ENRICH_CONCURRENCY,
+  CLOUD_METADATA_INITIAL_PREFIX_BYTES,
   CLOUD_METADATA_PREFIX_BYTES,
   confidentTechnicalPatch,
   enrichCloudTechnicalTracks,
@@ -143,13 +145,109 @@ test('enrichment is bounded, best-effort, and uses current provider identities',
 
   assert.equal(enriched, 1)
   assert.deepEqual(fetched, [
-    ['drive-current', 'broken', CLOUD_METADATA_PREFIX_BYTES],
-    ['drive-current', 'working', CLOUD_METADATA_PREFIX_BYTES],
+    ['drive-current', 'broken', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
+    ['drive-current', 'working', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
   ])
   assert.deepEqual(errors, [[1, 'network failure']])
   assert.deepEqual(updated, [[2, {
     codec: 'FLAC', bitrate: 900_000, sampleRate: 96_000, bitDepth: 24, channels: 2,
   }]])
+})
+
+test('enrichment fetches 256 KiB first and falls back to 2 MiB only when header parsing is incomplete', async () => {
+  const requests = []
+  const tracks = [
+    cloudTrack({ id: 10, item_id: 'fast-header', file_size: 10 * 1024 * 1024 }),
+    cloudTrack({ id: 11, item_id: 'big-cover-incomplete', file_size: 10 * 1024 * 1024 }),
+    cloudTrack({ id: 12, item_id: 'big-cover-throws', file_size: 10 * 1024 * 1024 }),
+    cloudTrack({ id: 13, item_id: 'small-file-complete', file_size: 64 * 1024 }),
+  ]
+  const patchesById = new Map()
+
+  const enriched = await enrichCloudTechnicalTracks(tracks, {
+    concurrency: 1,
+    fetchPrefix: async (_driveId, itemId, maxBytes) => {
+      requests.push([itemId, maxBytes])
+      const size = itemId === 'small-file-complete' ? 64 * 1024 : 10 * 1024 * 1024
+      return {
+        buffer: Buffer.alloc(Math.min(maxBytes, size)),
+        size,
+      }
+    },
+    parse: async (buffer, options) => {
+      const isFallback = buffer.byteLength === CLOUD_METADATA_PREFIX_BYTES
+      if (options.fileSize === 64 * 1024) {
+        return {
+          codec: null, codecProfile: null, bitrate: null, sampleRate: null,
+          bitDepth: null, channels: null, duration: null, completeFile: true,
+        }
+      }
+      if (!isFallback && requests.at(-1)[0] === 'big-cover-incomplete') {
+        return {
+          codec: 'MP3', codecProfile: null, bitrate: null, sampleRate: null,
+          bitDepth: null, channels: null, duration: null, completeFile: false,
+        }
+      }
+      if (!isFallback && requests.at(-1)[0] === 'big-cover-throws') {
+        throw new Error('truncated ID3 header')
+      }
+      return {
+        codec: 'FLAC', codecProfile: null, bitrate: null, sampleRate: 44_100,
+        bitDepth: 16, channels: 2, duration: null, completeFile: false,
+      }
+    },
+    update: (track, patch) => {
+      patchesById.set(track.id, patch)
+      return true
+    },
+    yield: async () => {},
+  }, new AbortController().signal)
+
+  assert.equal(enriched, 4)
+  assert.deepEqual(requests, [
+    ['fast-header', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
+    ['big-cover-incomplete', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
+    ['big-cover-incomplete', CLOUD_METADATA_PREFIX_BYTES],
+    ['big-cover-throws', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
+    ['big-cover-throws', CLOUD_METADATA_PREFIX_BYTES],
+    ['small-file-complete', CLOUD_METADATA_INITIAL_PREFIX_BYTES],
+  ])
+  assert.deepEqual(patchesById.get(10), { codec: 'FLAC', sampleRate: 44_100, bitDepth: 16, channels: 2 })
+  assert.deepEqual(patchesById.get(11), { codec: 'FLAC', sampleRate: 44_100, bitDepth: 16, channels: 2 })
+  assert.deepEqual(patchesById.get(12), { codec: 'FLAC', sampleRate: 44_100, bitDepth: 16, channels: 2 })
+  assert.deepEqual(patchesById.get(13), {})
+})
+
+test('enrichment runs with bounded concurrency and batches updates', async () => {
+  let inFlight = 0
+  let maxInFlight = 0
+  const batches = []
+  const tracks = Array.from({ length: 10 }, (_, idx) => cloudTrack({ id: idx + 1, item_id: `item-${idx + 1}` }))
+
+  const enriched = await enrichCloudTechnicalTracks(tracks, {
+    batchSize: 4,
+    fetchPrefix: async () => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      inFlight -= 1
+      return { buffer: Buffer.from('prefix') }
+    },
+    parse: async () => ({
+      codec: 'FLAC', codecProfile: null, bitrate: null, sampleRate: 48_000,
+      bitDepth: 24, channels: 2, duration: null, completeFile: false,
+    }),
+    updateBatch: updates => {
+      batches.push(updates.map(u => u.track.id))
+      return updates.length
+    },
+    yield: async () => {},
+  }, new AbortController().signal)
+
+  assert.equal(enriched, 10)
+  assert.equal(maxInFlight, CLOUD_METADATA_ENRICH_CONCURRENCY)
+  assert.equal(batches.reduce((sum, batch) => sum + batch.length, 0), 10)
+  assert.ok(batches.length <= 3)
 })
 
 test('enrichment stops before parsing or updating after cancellation', async () => {

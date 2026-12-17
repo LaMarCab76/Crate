@@ -4,6 +4,7 @@ import { CodecStrip } from './CodecStrip'
 import { Icon } from './Icon'
 import { TrackLoadingOverlay } from './TrackLoadingOverlay'
 import { OutputPathRow } from './OutputPathRow'
+import { useThrottledVolumeControl } from './PlaybackProgress'
 import { formatPlaybackTimePair, splitArtist, titleWithFeatured } from '@renderer/utils/format'
 import {
   toggleTrackFavorite,
@@ -45,14 +46,9 @@ export function ClassicPlayerBar({
   const status = usePlaybackStore(s => s.status)
   const streamSource = usePlaybackStore(s => s.streamSource)
   const streamSourceState = usePlaybackStore(s => s.streamSourceState)
-  const positionSec = usePlaybackStore(s => s.positionSec)
-  const durationSec = usePlaybackStore(s => s.durationSec)
-  const volume = usePlaybackStore(s => s.volume)
   const togglePlay = useQueueStore(s => s.togglePlay)
-  const seek = useQueueStore(s => s.seek)
   const next = useQueueStore(s => s.next)
   const previous = useQueueStore(s => s.previous)
-  const setVolume = useQueueStore(s => s.setVolume)
   const isTrackTransitioning = useQueueStore(s => s.isTrackTransitioning)
   const shuffle = useQueueStore(s => s.shuffle)
   const repeat = useQueueStore(s => s.repeat)
@@ -62,7 +58,6 @@ export function ClassicPlayerBar({
   const artist = useArtistByUiId(track?.artistId)
   const [lastAlbum, setLastAlbum] = useState<Album | null>(null)
   const displayAlbum = album ?? (track?.albumId === lastAlbum?.id ? lastAlbum : undefined)
-  const [dragProgress, setDragProgress] = useState<number | null>(null)
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false)
   const [outputDevices, setOutputDevices] = useState<AudioOutputDevice[]>([])
   const [deviceLoading, setDeviceLoading] = useState(false)
@@ -73,11 +68,9 @@ export function ClassicPlayerBar({
   const deviceMenuRef = useRef<HTMLDivElement>(null)
   const deviceButtonRef = useRef<HTMLButtonElement>(null)
   const focusOutputMenuRef = useRef(false)
-  const dragTrackRef = useRef<string | null>(null)
 
   useEffect(() => {
     setDeviceMenuOpen(false)
-    setDragProgress(null)
   }, [viewKey, closing, currentTrack?.id])
 
   useEffect(() => {
@@ -141,56 +134,9 @@ export function ClassicPlayerBar({
   const { primary: artistPrimary, featured: artistFeatured } = splitArtist(track.artist)
   const barTitle = titleWithFeatured(track.t, artistFeatured)
   const playing = status === 'playing'
-  const progress = durationSec > 0 ? Math.max(0, Math.min(1, positionSec / durationSec)) : 0
-  const displayProgress = dragProgress ?? progress
-  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
-  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
   const canOpenAlbum = album != null && onOpenAlbum != null && !album.id.startsWith('a-unresolved-')
   const canOpenArtist = artist != null && onOpenArtist != null
   const showFallbackBadge = streamSource === 'file' && streamSourceState === 'promoting'
-
-  const pointerFraction = (event: PointerEvent<HTMLDivElement>) => {
-    const bounds = event.currentTarget.getBoundingClientRect()
-    return bounds.width > 0 ? Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) : 0
-  }
-
-  const onProgressPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || durationSec <= 0 || closing) return
-    event.preventDefault()
-    event.currentTarget.setPointerCapture(event.pointerId)
-    dragTrackRef.current = track.id
-    setDragProgress(pointerFraction(event))
-  }
-
-  const onProgressPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!closing && event.currentTarget.hasPointerCapture(event.pointerId)) setDragProgress(pointerFraction(event))
-  }
-
-  const onProgressPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-    event.currentTarget.releasePointerCapture(event.pointerId)
-    if (!closing && dragTrackRef.current === usePlaybackStore.getState().currentTrack?.id) {
-      void seek(pointerFraction(event) * durationSec)
-    }
-    setDragProgress(null)
-  }
-
-  const onVolumePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || closing) return
-    event.preventDefault()
-    event.currentTarget.setPointerCapture(event.pointerId)
-    void setVolume(pointerFraction(event))
-  }
-
-  const onVolumePointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!closing && event.currentTarget.hasPointerCapture(event.pointerId)) void setVolume(pointerFraction(event))
-  }
-
-  const onVolumePointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-    event.currentTarget.releasePointerCapture(event.pointerId)
-    if (!closing) void setVolume(pointerFraction(event))
-  }
 
   const loadOutputDevices = async () => {
     setDeviceLoading(true)
@@ -269,48 +215,7 @@ export function ClassicPlayerBar({
 
   return (
     <div className={`player-bottom-shell ${closing ? 'closing' : ''}`}>
-      <div className="pane-bg-canvas" aria-hidden="true">
-        <div className="np-bg-blob np-bg-blob-a" />
-        <div className="np-bg-blob np-bg-blob-b" />
-        <div className="np-bg-blob np-bg-blob-c" />
-        <div className="np-bg-blob np-bg-blob-d" />
-      </div>
-      <div className="pane-bg-scrim" aria-hidden="true" />
-
-      <div
-        className="pb-top-progress"
-        style={{ '--pct': `${displayProgress * 100}%` } as CSSProperties}
-      >
-        <div
-          className="track"
-          onPointerDown={onProgressPointerDown}
-          onPointerMove={onProgressPointerMove}
-          onPointerUp={onProgressPointerUp}
-          onPointerCancel={() => setDragProgress(null)}
-          onLostPointerCapture={() => setDragProgress(null)}
-          onKeyDown={event => {
-            if (closing || durationSec <= 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-            event.preventDefault()
-            const target = event.key === 'Home' ? 0 : event.key === 'End' ? durationSec : positionSec + (event.key === 'ArrowRight' ? 5 : -5)
-            void seek(Math.max(0, Math.min(durationSec, target)))
-          }}
-          role="slider"
-          tabIndex={closing ? -1 : 0}
-          aria-label="Posición de reproducción"
-          aria-valuemin={0}
-          aria-valuemax={Math.max(0, durationSec)}
-          aria-valuenow={Math.max(0, Math.min(durationSec, displayPositionSec))}
-          aria-disabled={durationSec <= 0 || closing}
-          style={{ touchAction: 'none' }}
-          aria-valuetext={displayTimes.elapsedText}
-        >
-          <div className="fill" style={{ width: `${displayProgress * 100}%` }} />
-        </div>
-        <div className="pb-progress-times" aria-hidden="true">
-          <span>{displayTimes.elapsedText}</span>
-          <span>-{displayTimes.remainingText}</span>
-        </div>
-      </div>
+      <ClassicProgressBar closing={closing} trackId={track.id} viewKey={viewKey} />
 
       <div className="player-bottom-bar" {...(closing ? { inert: '' as const } : {})}>
         <div className="pb-now" onContextMenu={event => onOpenTrackMenu(event, track)}>
@@ -426,34 +331,7 @@ export function ClassicPlayerBar({
           <button type="button" className="tb-icon-btn" title="Acciones de la canción" aria-label="Acciones de la canción" onClick={event => onOpenTrackMenu(event, track)}>
             <Icon name="ellipsis" size={14} />
           </button>
-          <div className="pb-volume">
-            <span className="ic"><Icon name={volume === 0 ? 'volumeM' : 'volume'} size={14} /></span>
-            <div className="slider-wrap" style={{ '--pct': `${volume * 100}%` } as CSSProperties}>
-              <div
-                className="track"
-                onPointerDown={onVolumePointerDown}
-                onPointerMove={onVolumePointerMove}
-                onPointerUp={onVolumePointerUp}
-                onKeyDown={event => {
-                  if (closing || !['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(event.key)) return
-                  event.preventDefault()
-                  const direction = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 0.05 : -0.05
-                  void setVolume(Math.max(0, Math.min(1, volume + direction)))
-                }}
-                role="slider"
-                tabIndex={0}
-                aria-label="Volumen"
-                style={{ touchAction: 'none' }}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(volume * 100)}
-                aria-valuetext={`${Math.round(volume * 100)}%`}
-              >
-                <div className="fill" style={{ width: `${volume * 100}%` }} />
-              </div>
-              <div className="dot" aria-hidden="true" />
-            </div>
-          </div>
+          <ClassicVolumeControl closing={closing} />
           <div className="output-device-control" ref={deviceMenuRef}>
             <button
               ref={deviceButtonRef}
@@ -524,6 +402,134 @@ export function ClassicPlayerBar({
             <Icon name="chevU" size={15} />
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+function ClassicProgressBar({
+  closing,
+  trackId,
+  viewKey,
+}: {
+  closing: boolean
+  trackId: string
+  viewKey?: unknown
+}) {
+  const positionSec = usePlaybackStore(s => s.positionSec)
+  const durationSec = usePlaybackStore(s => s.durationSec)
+  const seek = useQueueStore(s => s.seek)
+  const [dragProgress, setDragProgress] = useState<number | null>(null)
+  const dragTrackRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    setDragProgress(null)
+  }, [viewKey, closing, trackId])
+
+  const progress = durationSec > 0 ? Math.max(0, Math.min(1, positionSec / durationSec)) : 0
+  const displayProgress = dragProgress ?? progress
+  const displayPositionSec = dragProgress !== null ? dragProgress * durationSec : positionSec
+  const displayTimes = formatPlaybackTimePair(displayPositionSec, durationSec)
+
+  const pointerFraction = (event: PointerEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect()
+    return bounds.width > 0 ? Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) : 0
+  }
+
+  const onProgressPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || durationSec <= 0 || closing) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    dragTrackRef.current = trackId
+    setDragProgress(pointerFraction(event))
+  }
+
+  const onProgressPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (!closing && event.currentTarget.hasPointerCapture(event.pointerId)) setDragProgress(pointerFraction(event))
+  }
+
+  const onProgressPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+    event.currentTarget.releasePointerCapture(event.pointerId)
+    if (!closing && dragTrackRef.current === usePlaybackStore.getState().currentTrack?.id) {
+      void seek(pointerFraction(event) * durationSec)
+    }
+    setDragProgress(null)
+  }
+
+  return (
+    <div
+      className="pb-top-progress"
+      style={{ '--pct': `${displayProgress * 100}%` } as CSSProperties}
+    >
+      <div
+        className="track"
+        onPointerDown={onProgressPointerDown}
+        onPointerMove={onProgressPointerMove}
+        onPointerUp={onProgressPointerUp}
+        onPointerCancel={() => setDragProgress(null)}
+        onLostPointerCapture={() => setDragProgress(null)}
+        onKeyDown={event => {
+          if (closing || durationSec <= 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+          event.preventDefault()
+          const target = event.key === 'Home' ? 0 : event.key === 'End' ? durationSec : positionSec + (event.key === 'ArrowRight' ? 5 : -5)
+          void seek(Math.max(0, Math.min(durationSec, target)))
+        }}
+        role="slider"
+        tabIndex={closing ? -1 : 0}
+        aria-label="Posición de reproducción"
+        aria-valuemin={0}
+        aria-valuemax={Math.max(0, durationSec)}
+        aria-valuenow={Math.max(0, Math.min(durationSec, displayPositionSec))}
+        aria-disabled={durationSec <= 0 || closing}
+        style={{ touchAction: 'none' }}
+        aria-valuetext={displayTimes.elapsedText}
+      >
+        <div className="fill" style={{ width: `${displayProgress * 100}%` }} />
+      </div>
+      <div className="pb-progress-times" aria-hidden="true">
+        <span>{displayTimes.elapsedText}</span>
+        <span>-{displayTimes.remainingText}</span>
+      </div>
+    </div>
+  )
+}
+
+function ClassicVolumeControl({ closing }: { closing: boolean }) {
+  const {
+    displayVolume,
+    pctStyle,
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    onPointerCancel,
+    onKeyDown,
+  } = useThrottledVolumeControl({ disabled: closing })
+
+  return (
+    <div className="pb-volume">
+      <span className="ic"><Icon name={displayVolume === 0 ? 'volumeM' : 'volume'} size={14} /></span>
+      <div className="slider-wrap" style={pctStyle}>
+        <div
+          className="track"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerCancel}
+          onLostPointerCapture={onPointerCancel}
+          onKeyDown={onKeyDown}
+          role="slider"
+          tabIndex={0}
+          aria-label="Volumen"
+          style={{ touchAction: 'none' }}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(displayVolume * 100)}
+          aria-valuetext={`${Math.round(displayVolume * 100)}%`}
+        >
+          <div className="fill" style={{ width: `${displayVolume * 100}%` }} />
+        </div>
+        <div className="dot" aria-hidden="true" />
       </div>
     </div>
   )

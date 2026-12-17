@@ -6,13 +6,8 @@
 
 .window[data-interface="classic"] {
   width: 100%; height: 100%;
-  background:
-    linear-gradient(180deg,
-      color-mix(in oklab, var(--bg-pal-2, var(--bg-tint)) 30%, transparent) 0%,
-      color-mix(in oklab, var(--bg-pal-2, var(--bg-tint)) 30%, transparent) 10%,
-      color-mix(in oklab, var(--bg-pal-1, var(--bg-tint)) 26%, transparent) 48%,
-      color-mix(in oklab, var(--bg-pal-0, var(--bg-tint)) 32%, transparent) 100%),
-    var(--bg-window);
+  /* The shared .window backdrop owns the theme and artwork wash in both
+   * layouts. Classic changes geometry without restoring its old gradient. */
   display: flex; flex-direction: column;
   overflow: hidden;
   position: relative;
@@ -83,15 +78,15 @@
 
 .window[data-interface="classic"] .sidebar {
   width: var(--sb-w); flex-shrink: 0;
-  background: var(--bg-sidebar);
-  backdrop-filter: blur(40px) saturate(180%);
-  -webkit-backdrop-filter: blur(40px) saturate(180%);
+  background: var(--gl-panel-fill);
+  backdrop-filter: var(--gl-panel-filter);
+  -webkit-backdrop-filter: var(--gl-panel-filter);
   display: flex; flex-direction: column;
   min-height: 0;
   min-width: var(--sb-w);
   opacity: 1;
   transform: translateX(0);
-  filter: saturate(110%);
+  filter: none;
   visibility: visible;
   overflow: hidden;
   
@@ -105,14 +100,14 @@
     pointer-events 0ms linear;
 }
 
-.window[data-interface="classic"] .sidebar.solid { background: var(--bg-sidebar-solid); backdrop-filter: none; }
+.window[data-interface="classic"] .sidebar.solid { background: var(--gl-panel-solid); backdrop-filter: none; -webkit-backdrop-filter: none; }
 
 .window[data-interface="classic"] .sidebar-open {
   width: var(--sb-w);
   min-width: var(--sb-w);
   opacity: 1;
   transform: translateX(0);
-  filter: saturate(110%);
+  filter: none;
   visibility: visible;
   pointer-events: auto;
   transition-delay: 0ms;
@@ -867,7 +862,7 @@
   position: relative;
   width: 340px;
   min-width: 340px;
-  background: transparent;
+  background: var(--gl-panel-fill);
   display: flex; flex-direction: column;
   min-height: 0;
   opacity: 1;
@@ -941,7 +936,6 @@
   opacity: 1;
   transform: translateX(0);
   clip-path: inset(0 0 0 0 round 0);
-  will-change: flex-basis, width, min-width, opacity, transform, clip-path;
   animation: classic-lyrics-side-enter var(--lyrics-side-duration) var(--lyrics-side-ease) both;
   transition:
     flex-basis 300ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -1588,7 +1582,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   transform: translate3d(0, 0, 0);
   transition: transform 360ms cubic-bezier(0.18, 0.92, 0.22, 1);
-  will-change: transform;
 }
 
 .window[data-interface="classic"] .pp-tab-slider.show-up-next {
@@ -1806,7 +1799,6 @@
   clip-path: inset(0 0 0 0);
   overflow: hidden;
   transform-origin: top center;
-  will-change: max-height, clip-path, opacity, transform;
   transition:
     max-height 260ms cubic-bezier(0.22, 1, 0.36, 1),
     clip-path 260ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -2189,7 +2181,7 @@
   flex-shrink: 0;
   position: relative;
   z-index: 30;
-  background: var(--np-player-surface-background);
+  background: var(--gl-island-fill);
   border-top: 0.5px solid color-mix(in srgb, var(--divider) 92%, transparent);
   border-radius: 0;
   overflow: visible;
@@ -2227,7 +2219,10 @@
   opacity: 0;
 }
 
-.window[data-interface="classic"] .player-dock.collapsed .player-dock-inner,
+.window[data-interface="classic"] .player-dock.collapsed .player-dock-inner {
+  overflow: hidden;
+}
+
 .window[data-interface="classic"] .player-dock.priming .player-dock-inner,
 .window[data-interface="classic"] .player-dock.entering .player-dock-inner {
   overflow: hidden;
@@ -2579,46 +2574,6 @@
 
 }
 
-.window[data-interface="classic"] .player-pane,
-.window[data-interface="classic"] .lyrics-side-pane,
-.window[data-interface="classic"] .player-bottom-shell {
-  color: #fff;
-  --text-primary: rgba(255, 255, 255, 0.95);
-  --text-secondary: rgba(255, 255, 255, 0.64);
-  --text-tertiary: rgba(255, 255, 255, 0.46);
-  --text-quaternary: rgba(255, 255, 255, 0.3);
-  --bg-panel: #242427;
-  --bg-elev: #2c2c2f;
-  --bg-hover: rgba(255, 255, 255, 0.08);
-  --bg-active: rgba(255, 255, 255, 0.13);
-  --bg-selected: rgba(255, 255, 255, 0.16);
-  --bg-row-alt: rgba(255, 255, 255, 0.03);
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-default: rgba(255, 255, 255, 0.12);
-  --border-strong: rgba(255, 255, 255, 0.2);
-  --divider: rgba(255, 255, 255, 0.12);
-  --accent: rgba(255, 255, 255, 0.95);
-  --accent-soft: rgba(255, 255, 255, 0.14);
-  --up-next-toast-bg: rgba(18, 18, 22, 0.32);
-  --up-next-toast-border: rgba(255, 255, 255, 0.18);
-}
-
-.window[data-interface="classic"] .pane-bg-canvas {
-  position: absolute; inset: 0; z-index: 0; overflow: hidden;
-  pointer-events: none;
-  border-radius: inherit;
-}
-
-.window[data-interface="classic"] .pane-bg-scrim {
-  position: absolute; inset: 0; z-index: 0; pointer-events: none;
-  border-radius: inherit;
-  background:
-    linear-gradient(to bottom,
-      rgba(0, 0, 0, 0.10) 0%,
-      rgba(0, 0, 0, 0.04) 38%,
-      rgba(0, 0, 0, 0.34) 100%);
-}
-
 .window[data-interface="classic"] .player-pane > .pp-header,
 .window[data-interface="classic"] .player-pane > .pp-tab-content,
 .window[data-interface="classic"] .lyrics-side-pane > .lyrics-side-head,
@@ -2633,7 +2588,7 @@
   flex: 0 0 auto;
   min-height: 0;
   overflow: hidden;
-  background: var(--np-player-surface-background);
+  background: transparent;
   transition: background 400ms ease;
 }
 
@@ -2650,10 +2605,7 @@
   gap: 2px;
   height: var(--device-nav-row-height);
   padding: 0 12px;
-  background:
-    linear-gradient(color-mix(in oklab, var(--bg-tint) 22%, transparent),
-                    color-mix(in oklab, var(--bg-tint) 22%, transparent)),
-    transparent;
+  background: var(--gl-seg-track);
   border-bottom: 0.5px solid var(--divider);
   overflow-x: auto;
   scrollbar-width: none;
@@ -2663,10 +2615,7 @@
 
 .window[data-interface="classic"] .device-section-subtabs {
   height: var(--device-nav-row-height);
-  background:
-    linear-gradient(color-mix(in oklab, var(--bg-tint) 11%, transparent),
-                    color-mix(in oklab, var(--bg-tint) 11%, transparent)),
-    transparent;
+  background: color-mix(in srgb, var(--gl-seg-track) 72%, transparent);
 }
 
 .window[data-interface="classic"] .device-subtabs {
@@ -2738,7 +2687,6 @@
   --gl-sticky-top: 0px;
   --gl-sb-cap: 420px;
 }
-.window[data-interface="classic"]::before,
 .window[data-interface="classic"] .gl-drag-strip,
 .window[data-interface="classic"] .gl-drag-corner,
 .window[data-interface="classic"] .gl-scroll-edge,
@@ -2839,8 +2787,9 @@
   inset: auto;
   border-radius: 0;
   box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+  background: var(--gl-panel-fill);
+  backdrop-filter: var(--gl-panel-filter);
+  -webkit-backdrop-filter: var(--gl-panel-filter);
   flex-basis: auto;
   --gl-text: var(--text-primary);
   --gl-text-2: var(--text-secondary);
@@ -2851,7 +2800,6 @@
   --gl-btn-hover: var(--bg-selected);
   --gl-hairline: var(--divider);
   --gl-primary-fill: var(--text-primary);
-  --gl-primary-text: #1c1c1e;
   --pp-band: rgba(255,255,255,0.04);
   --pp-rail: var(--bg-active);
   --pp-fill: var(--text-primary);
@@ -2915,7 +2863,7 @@
   max-height: calc(100vh - 124px);
   overflow-y: auto;
 }
-.window[data-interface="classic"] .player-bottom-shell .pb-controls button.play { color: #1c1c1e; }
+.window[data-interface="classic"] .player-bottom-shell .pb-controls button.play { color: var(--bg-window); }
 .window[data-interface="classic"] .player-bottom-shell button:focus-visible,
 .window[data-interface="classic"] .player-bottom-shell [role="slider"]:focus-visible {
   outline: 2px solid currentColor;
@@ -2972,9 +2920,6 @@
   font-weight: 700;
 }
 .window[data-interface="classic"] .player-bottom-shell.closing .pb-top-progress { pointer-events: none; }
-.window[data-interface="classic"] .player-pane,
-.window[data-interface="classic"] .lyrics-side-pane,
-.window[data-interface="classic"] .player-bottom-shell { --bg-window: #1c1c1e; }
 /* On a narrow content column the search field temporarily uses the toolbar
  * width so the Todos/Aquí scope remains reachable with mouse and keyboard.
  */
