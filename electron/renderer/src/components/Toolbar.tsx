@@ -44,7 +44,7 @@ const SEARCH_SHORTCUT_BLOCKERS = [
 
 // Views that render their own large title at the top of the content. The
 // toolbar title stays hidden there until that heading scrolls under the pill.
-const IN_CONTENT_TITLE_VIEWS: ReadonlySet<View['kind']> = new Set(['library', 'favoriteTracks', 'playlist'])
+const IN_CONTENT_TITLE_VIEWS: ReadonlySet<View['kind']> = new Set(['library', 'favoriteTracks', 'playlist', 'comparison'])
 
 const titleMap: Record<View['kind'], string> = {
   library: 'Songs',
@@ -64,6 +64,7 @@ const titleMap: Record<View['kind'], string> = {
   device: 'Device',
   metadataFix: 'Completar metadatos',
   duplicates: 'Temas duplicados',
+  comparison: 'Comparar bibliotecas',
 }
 
 function titleForView(view: View): string {

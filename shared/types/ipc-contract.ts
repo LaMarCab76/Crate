@@ -1059,6 +1059,7 @@ export interface FolderCleanupApi {
 }
 
 export interface Api {
+  comparison: import('./comparison').ComparisonApi
   interfaces: import('./interfaces').InterfacesApi
   meta: MetaApi
   library: LibraryApi

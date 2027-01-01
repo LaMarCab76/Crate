@@ -33,6 +33,7 @@ export type ActivityActionId =
   | 'open-import'
   | 'open-updates'
   | 'open-duplicates'
+  | 'open-comparison'
   | 'confirm-folder-cleanup'
   | 'keep-folder-cleanup'
 

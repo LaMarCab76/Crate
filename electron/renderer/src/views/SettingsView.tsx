@@ -38,6 +38,9 @@ const InterfaceManager = lazy(() =>
 const LibraryLocationsPanel = lazy(() =>
   import('@renderer/components/LibraryLocationsPanel').then(m => ({ default: m.LibraryLocationsPanel }))
 )
+const ComparisonSettings = lazy(() =>
+  import('@renderer/components/comparison/Sources').then(m => ({ default: m.ComparisonSettings })),
+)
 const FolderRemovalConfirmModal = lazy(() =>
   import('@renderer/components/FolderRemovalConfirmModal').then(m => ({ default: m.FolderRemovalConfirmModal }))
 )
@@ -1015,6 +1018,7 @@ function LibrariesSection({
     <>
       <Suspense fallback={null}>
         <LibraryLocationsPanel />
+        <ComparisonSettings />
       </Suspense>
       <LibraryVolumeClassificationPanel onConnectDevice={onConnectDevice} />
       <section className="set-section">

@@ -117,6 +117,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Prepare universal comparison helpers
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Test comparison engine
+        run: cargo test --locked --manifest-path native/comparison/Cargo.toml
+
+      - name: Build comparison helpers
+        run: npm run build:comparison -- --universal
+
       - name: Validate release version
         shell: bash
         run: |
@@ -161,7 +171,7 @@ jobs:
 
       - name: Build unsigned macOS packages
         if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.unsigned_macos == true)
-        run: npm run verify:native -- --platform=darwin --arch=universal && npm run build && npx electron-builder --mac --config electron-builder.unsigned.yml --publish never
+        run: npm run verify:native -- --platform=darwin --arch=universal && npx electron-vite build && npx electron-builder --mac --config electron-builder.unsigned.yml --publish never
 
       - name: Smoke packaged native resources
         run: npm run verify:native -- --packaged-root=release --load

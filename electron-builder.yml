@@ -18,6 +18,9 @@ files:
   - package.json
 
 extraResources:
+  - from: native/comparison/bin
+    to: native/comparison
+    filter: ["crate-compare", "crate-compare.exe", "crate-music-library", "THIRD_PARTY_NOTICES.txt"]
   - from: native/libs
     to: native/libs
     # Crate no longer uses BASS; never ship stale copies left in native/libs.
@@ -42,6 +45,7 @@ mac:
   entitlementsInherit: electron-build/entitlements.mac.plist
   notarize: true
   extendInfo:
+    NSAppleMusicUsageDescription: Crate necesita leer las canciones de tu biblioteca de Música para compararlas con tus archivos locales.
     NSDesktopFolderUsageDescription: Crate necesita leer y modificar las bibliotecas de música que elijas, incluso para editar metadatos y mover archivos a la Papelera.
     NSDocumentsFolderUsageDescription: Crate necesita leer y modificar las bibliotecas de música que elijas, incluso para editar metadatos y mover archivos a la Papelera.
     NSDownloadsFolderUsageDescription: Crate necesita leer y modificar las bibliotecas de música que elijas, incluso para editar metadatos y mover archivos a la Papelera.

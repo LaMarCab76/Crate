@@ -6,6 +6,7 @@ import { Icon, type IconName } from './Icon'
 import type { View } from '@renderer/runtime/navigation'
 import { useDeviceStore } from '@renderer/stores/deviceStore'
 import { useDuplicateStore } from '@renderer/stores/duplicateStore'
+import { useComparisonStore } from '@renderer/stores/comparisonStore'
 import {
   useFavoriteArtists,
   useLibraryStore,
@@ -87,6 +88,7 @@ export function Sidebar({
   const devices = useDeviceStore(s => s.devices)
   const candidates = useDeviceStore(s => s.candidates)
   const duplicateCount = useDuplicateStore(s => s.summary.pendingCount)
+  const reviewCount = useComparisonStore(s => s.status?.counts.review ?? 0)
 
   const addLibrary = async () => {
     const picked = await pickFolder()
@@ -121,6 +123,7 @@ export function Sidebar({
         <Item id="genres" selectedKey={selectedKey} icon="genre" label="Genres" onClick={() => setView({ kind: 'genres' })} />
         <Item id="recent" selectedKey={selectedKey} icon="recent" label="Recently Added" onClick={() => setView({ kind: 'recent' })} />
         <Item id="duplicates" selectedKey={selectedKey} icon="duplicate" label="Duplicados" badge={duplicateCount > 0 ? duplicateCount : undefined} onClick={() => setView({ kind: 'duplicates' })} />
+        <Item id="comparison" selectedKey={selectedKey} icon="compare" label="Comparar" badge={reviewCount || undefined} onClick={() => setView({ kind: 'comparison' })} />
 
         <SectionLabel label="Devices" onAdd={addDevice} title="Administrar dispositivos" />
         {visibleDevices.length === 0 && (

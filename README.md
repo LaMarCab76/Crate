@@ -9,14 +9,21 @@ engine (FFmpeg for decoding, miniaudio for output).
 
 ## Quick start
 
+The library comparison helper needs Rust 1.88 or newer with Cargo. On macOS
+use Xcode with a macOS 14 or newer SDK. The dev and build scripts compile
+the helpers automatically. For a Mac release, install both Rust targets with
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+
 ```bash
 npm install
 npm run fetch:native  # downloads the native libraries for this OS
+npm run build:comparison # also needed before standalone integration tests
 npm run verify:native # checks the audio engine + Chromaprint before launch/package
 npm run dev          # Electron dev window with Vite HMR
 npm test             # Node test suite
 npm run typecheck    # tsc for the main + renderer projects
 npm run build        # bundles main, preload, renderer into out/
+npm run smoke:comparison # after build, isolated Electron comparison test
 npm run dist         # packages an installer with electron-builder
 npm run dist:mac     # DMG (x64 + arm64)
 npm run dist:win     # NSIS installer (x64)
@@ -37,6 +44,21 @@ automatic installation of updates. A manual workflow dispatch can still use
 Developer ID signing, notarization, stapling, and Gatekeeper validation when
 the required Apple credentials are available.
 
+## Compare saved music
+
+Open **Library → Comparar** or **Preferencias → Bibliotecas → Administrar
+fuentes**. Compare local library folders with Spotify Liked Songs, the
+authorized Music library on macOS 14+, or both. The comparator runs locally.
+Manual decisions affect only the comparison. The view also accepts Spotify
+account library JSON and a full Music library XML export on all platforms.
+
+For direct Spotify access, register `http://127.0.0.1:47129/callback` for
+the authorized application. Enter its public client ID when connecting or
+set `CRATE_SPOTIFY_CLIENT_ID` at build time. The desktop flow uses PKCE
+and requests only `user-library-read`. No client secret is required.
+
+See [setup, coverage and validation (Spanish)](docs/comparar-bibliotecas/uso.md).
+
 ## Optional OneDrive setup
 
 Crate supports personal OneDrive accounts through OAuth without embedding a
@@ -55,6 +77,7 @@ electron/
     audio/        koffi bindings to libcrate_audio, AudioEngine, GaplessController, EQ, exclusive mode
     db/           better-sqlite3 connection, migrator + 30 SQL migrations, repositories
     cloud/        OneDrive auth, Graph client, delta index, portable manifests
+    comparison/   Isolated library readers, comparison history and decisions
     library-mirror/ persistent local/cloud backup plans and journals
     library-migration/ relocate/merge planning, execution and recovery
     devices/      DAP detection, sync planner/journal, Rockbox theme scanner, artwork optimizer
@@ -76,6 +99,7 @@ electron/
       styles/       globals.css
 shared/         Cross-process TypeScript: IPC contract, library/db/device types,
                 LRC parser, equalizer + device-sync constants
+native/comparison/ Rust matching and export readers, Swift MusicKit adapter
 native/crate-audio/ C source of libcrate_audio (FFmpeg + miniaudio engine), fixtures and tests
 native/libs/    Built libcrate_audio plus the pinned Chromaprint duplicate-fingerprint library
 licenses/       Apache-2.0 text for the parts derived from HiFidelity

@@ -3,6 +3,14 @@
 Crate is released under GPL-3.0-or-later (see `LICENSE`). It depends on the
 following third-party components, which keep their own licenses.
 
+## Library comparison
+
+The title and artist normalization code in `native/comparison/src/title.rs`
+is adapted from Lautaro Caballero's Spotify AM Sync, revision `f057e9c` (MIT).
+See `licenses/Spotify-AM-Sync-MIT.txt`. The comparison helper includes Rust
+libraries whose license texts ship in `native/comparison/THIRD_PARTY_NOTICES.txt`
+in the application's resources. The Apple Music reader uses system frameworks.
+
 ## HiFidelity (Apache-2.0)
 
 Crate began as a rewrite of [HiFidelity](https://github.com/rvarunrathod/HiFidelity),

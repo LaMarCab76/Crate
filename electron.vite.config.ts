@@ -4,16 +4,19 @@ import { resolve } from 'node:path'
 
 export default defineConfig({
   main: {
+    define: {
+      // Optional public application id. OAuth secrets never belong in the bundle.
+      __CRATE_SPOTIFY_CLIENT_ID__: JSON.stringify(process.env.CRATE_SPOTIFY_CLIENT_ID?.trim() ?? ''),
+    },
     plugins: [externalizeDepsPlugin()],
     build: {
       outDir: 'out/main',
       rollupOptions: {
-        // Two main-process entries: the app entry and the library worker, which
-        // is forked as a utilityProcess. Rollup uses the object keys as the
-        // output [name], so this emits out/main/index.js + out/main/library-worker.js.
+        // The app forks each worker as an isolated utility process.
         input: {
           index: resolve(__dirname, 'electron/main/index.ts'),
           'library-worker': resolve(__dirname, 'electron/main/workers/library-worker.ts'),
+          'comparison-worker': resolve(__dirname, 'electron/main/comparison/worker.ts'),
         },
       },
     },

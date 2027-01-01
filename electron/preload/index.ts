@@ -140,6 +140,14 @@ function subscribe<T>(channel: string, handler: (payload: T) => void): EventOff 
 }
 
 const api: Api = {
+  comparison: {
+    status: previous => ipcRenderer.invoke('comparison:status',previous),
+    page: query => ipcRenderer.invoke('comparison:page',query),
+    detail: (revision,index) => ipcRenderer.invoke('comparison:detail',revision,index),
+    run: action => ipcRenderer.invoke('comparison:run',action),
+    cancel: () => ipcRenderer.invoke('comparison:cancel'),
+    onProgress: handler => subscribe('comparison:progress',handler),
+  },
   interfaces: {
     list: () => ipcRenderer.invoke('interfaces:list'),
     read: (id, revision) => ipcRenderer.invoke('interfaces:read', id, revision),

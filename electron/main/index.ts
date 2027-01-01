@@ -16,6 +16,7 @@ import {
   registerLibraryMigrationsChannel,
 } from './ipc/library-migrations-channel'
 import { disposeDuplicateChannel, registerDuplicateChannel } from './ipc/duplicate-channel'
+import { disposeComparisonChannel, registerComparisonChannel } from './ipc/comparison-channel'
 import { registerFolderCleanupChannel } from './ipc/folder-cleanup-channel'
 import { registerProtocolHandlers, registerProtocolSchemes } from './protocol'
 import { getDeviceSyncService } from './devices/DeviceSyncService'
@@ -327,6 +328,7 @@ app.whenReady().then(() => {
   registerLibraryLocationsChannel()
   registerLibraryMigrationsChannel()
   registerDuplicateChannel()
+  registerComparisonChannel()
   registerFolderCleanupChannel()
   registerUpdatesChannel()
   registerInterfacesChannel(join(__dirname, '../preload/interface-guest.cjs'))
@@ -361,6 +363,7 @@ async function shutdownApplication(exitCode: number): Promise<void> {
   disposeInterfacesChannel()
   disposeLibraryLocationsChannel()
   disposeLibraryMigrationsChannel()
+  disposeComparisonChannel()
   try { await disposeDuplicateChannel() } catch { /* no active duplicate review */ }
   getFolderWatcher().stopAll()
   try { await stopLibraryMigrationRuntime() } catch (err) { console.error('[library-migration] dispose failed:', err) }

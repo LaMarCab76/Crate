@@ -2,6 +2,7 @@ import { parseFile } from 'music-metadata'
 import { basename, extname } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { saveArtwork, type ArtworkSaveResult } from './ArtworkCache.ts'
+import { normalizeIsrcs } from './isrc.ts'
 
 export interface PrecomputedFileStat {
   size: number
@@ -44,6 +45,7 @@ export interface TrackMetadata {
   originalReleaseDate: string | null
   releaseTypes: string[]
   mediaType: string | null
+  isrcs?: string[]
   musicbrainzRecordingId: string | null
   musicbrainzTrackId: string | null
   musicbrainzAlbumId: string | null
@@ -53,6 +55,7 @@ export interface TrackMetadata {
 }
 
 export function serializeTrackExtendedMetadata(md: Pick<TrackMetadata,
+  | 'isrcs'
   | 'releaseTypes'
   | 'musicbrainzRecordingId'
   | 'musicbrainzTrackId'
@@ -62,6 +65,7 @@ export function serializeTrackExtendedMetadata(md: Pick<TrackMetadata,
   | 'musicbrainzAlbumArtistIds'
 >): string {
   return JSON.stringify({
+    isrcs: md.isrcs,
     releaseTypes: md.releaseTypes,
     musicbrainzRecordingId: md.musicbrainzRecordingId,
     musicbrainzTrackId: md.musicbrainzTrackId,
@@ -197,6 +201,7 @@ export async function readTrackMetadata(
     originalReleaseDate: asString(common.originaldate ?? common.originalyear).trim() || null,
     releaseTypes: (common.releasetype ?? []).map(value => String(value).trim()).filter(Boolean),
     mediaType: asString(common.media).trim() || null,
+    isrcs: normalizeIsrcs(common.isrc),
     musicbrainzRecordingId: asString(common.musicbrainz_recordingid).trim() || null,
     musicbrainzTrackId: asString(common.musicbrainz_trackid).trim() || null,
     musicbrainzAlbumId: asString(common.musicbrainz_albumid).trim() || null,

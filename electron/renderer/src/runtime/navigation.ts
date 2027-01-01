@@ -8,6 +8,7 @@ export type View =
   | { kind: 'playlist'; playlist: Playlist }
   | { kind: 'metadataFix'; trackIds: number[]; title?: string; missingCount?: number }
   | { kind: 'duplicates'; candidateId?: string }
+  | { kind: 'comparison' }
 
 export interface RouteLibrary { albums: Album[]; artists: Artist[]; playlists: Playlist[] }
 
@@ -41,7 +42,7 @@ export function resolveRoute(route: string, library: RouteLibrary): View {
       if (!id || !['dashboard', 'sync', 'library', 'playlists', 'rockboxThemes'].includes(section)) throw new Error('Destino de dispositivo inválido.')
       return { kind, deviceId: id, section: section as Extract<View, { kind: 'device' }>['section'] }
     case 'library': case 'recent': case 'albums': case 'artists': case 'genres': case 'search':
-    case 'settings': case 'import': case 'devices': case 'favoriteTracks': case 'duplicates': return { kind }
+    case 'settings': case 'import': case 'devices': case 'favoriteTracks': case 'duplicates': case 'comparison': return { kind }
     default: throw new Error(`Destino de Crate desconocido: ${route}`)
   }
 }

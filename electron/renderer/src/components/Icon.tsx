@@ -1,6 +1,8 @@
 import { type CSSProperties, type ReactNode } from 'react'
 
 const ICONS: Record<string, ReactNode> = {
+  compare: <g><rect x="2" y="3" width="7.5" height="14" rx="2" /><rect x="10.5" y="3" width="7.5" height="14" rx="2" /><path d="M5 7h1.5M13.5 7H15M5 11h1.5M13.5 11H15" /></g>,
+  lock: <g><rect x="4" y="9" width="12" height="9" rx="2" /><path d="M6.5 9V6a3.5 3.5 0 0 1 7 0v3M10 12v3" /></g>,
   back:   <path d="M12 4l-6 6 6 6" />,
   fwd:    <path d="M8 4l6 6-6 6" />,
   // Compact 8-unit chevrons (inline with small text, menus, wizards).

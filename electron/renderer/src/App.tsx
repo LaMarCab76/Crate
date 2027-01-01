@@ -24,6 +24,7 @@ import type { DeviceDashboardTab } from './views/DevicesView'
 import type { DeviceSyncTab } from './views/DeviceSyncView'
 import type { DeviceLibrarySection } from './views/DeviceLibraryView'
 import { useTweaks, useListPrefsStore } from './stores/settingsStore'
+import { useComparisonStore } from './stores/comparisonStore'
 import { useMetadataFixIntent, useNavIntentStore } from './stores/navIntentStore'
 import { useAlbumByUiId, useFavoriteTracks, useLibraryStore } from './stores/libraryStore'
 import { usePlaybackStore } from './stores/playbackStore'
@@ -60,6 +61,7 @@ const DeviceSyncView = lazy(() => import('./views/DeviceSyncView').then(m => ({ 
 const DeviceLibraryView = lazy(() => import('./views/DeviceLibraryView').then(m => ({ default: m.DeviceLibraryView })))
 const MetadataFixView = lazy(() => import('./views/MetadataFixView').then(m => ({ default: m.MetadataFixView })))
 const DuplicateReviewView = lazy(() => import('./views/DuplicateReviewView').then(m => ({ default: m.DuplicateReviewView })))
+const ComparisonView = lazy(() => import('./views/ComparisonView').then(m => ({ default: m.ComparisonView })))
 
 export type { View } from './runtime/navigation'
 
@@ -328,10 +330,13 @@ function AppToolbar({
   contentScrolled: boolean
 }) {
   const currentViewQueryKind = queryKindForView(view)
-  const viewQueryable = currentViewQueryKind !== null
+  const comparing = view.kind === 'comparison'
+  const comparisonQuery = useComparisonStore(s => comparing ? s.query : '')
+  const viewQueryable = currentViewQueryKind !== null || comparing
   const viewQuery = useListPrefsStore(s => (currentViewQueryKind ? (s.listPrefs[currentViewQueryKind].query ?? '') : ''))
   const rawSetListPrefs = useListPrefsStore(s => s.setListPrefs)
   const setViewQuery = (q: string) => {
+    if (comparing) useComparisonStore.getState().setQuery(q)
     if (currentViewQueryKind) rawSetListPrefs(currentViewQueryKind, { query: q })
   }
 
@@ -359,8 +364,11 @@ function AppToolbar({
       searchQuery={searchQuery}
       onSearchQueryChange={onSearchQueryChange}
       searchScope={searchScope}
-      onSearchScopeChange={onSearchScopeChange}
-      viewQuery={viewQuery}
+      onSearchScopeChange={scope => {
+        if (comparing && scope === 'global') useComparisonStore.getState().setQuery('')
+        onSearchScopeChange(scope)
+      }}
+      viewQuery={comparing ? comparisonQuery : viewQuery}
       onViewQueryChange={setViewQuery}
       viewQueryable={viewQueryable}
       sidebarOpen={sidebarOpen}
@@ -860,6 +868,10 @@ export default function App() {
       case 'open-updates':
         openSettingsFromActivity('actualizaciones')
         break
+      case 'open-comparison':
+        navigate({ kind: 'comparison' }, { replace: view.kind === 'comparison' })
+        finishActivityNavigation()
+        break
       case 'open-duplicates':
         navigate({
           kind: 'duplicates',
@@ -1158,6 +1170,7 @@ export default function App() {
       case 'devices': return 'devices'
       case 'device': return `dev-${view.deviceId}-${view.section}`
       case 'duplicates': return 'duplicates'
+      case 'comparison': return 'comparison'
       default:          return null
     }
   })()
@@ -1345,6 +1358,8 @@ export default function App() {
         return <MetadataFixView trackIds={view.trackIds} missingCount={view.missingCount} onDone={goBack} />
       case 'duplicates':
         return <DuplicateReviewView candidateId={view.candidateId} />
+      case 'comparison':
+        return <ComparisonView />
       default:
         return <LibraryView />
     }
